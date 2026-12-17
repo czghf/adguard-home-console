@@ -9,6 +9,7 @@
       powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -CheckVersion
       powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -PickZip
       powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -PickDir [-Shot dlg.png]
+      powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -TryBuiltinUpdate  （试一次 AdGuard Home 内置更新并打印结果）
       powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -Trace      （写排障追踪到 %TEMP%）
       powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -SelfTest -Shot x.png -ForceScale 1.5
       powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -SelfTest -MockLatest v1.0.1 -Shot x.png
@@ -28,6 +29,7 @@ param(
     [switch]$CheckVersion,
     [switch]$PickZip,
     [switch]$PickDir,
+    [switch]$TryBuiltinUpdate,
     [switch]$Trace,
     [string]$Shot = '',
     [double]$ForceScale = 0,
@@ -459,14 +461,14 @@ function Get-SavedCred {
     return $null
 }
 
-function Invoke-Api([string]$method, [string]$path, $body, $cred) {
+function Invoke-Api([string]$method, [string]$path, $body, $cred, [int]$timeoutSec = 5) {
     $pair = '{0}:{1}' -f $cred.UserName, $cred.GetNetworkCredential().Password
     $auth = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pair))
     $p = @{
         Uri             = $WebUrl + $path
         Method          = $method
         Headers         = @{ Authorization = $auth }
-        TimeoutSec      = 5
+        TimeoutSec      = $timeoutSec
         UseBasicParsing = $true
         ErrorAction     = 'Stop'
     }
@@ -800,6 +802,7 @@ $script:verReq    = $null
 $script:verStart  = Get-Date
 $script:updProc   = $null        # 离线更新子进程
 $script:verBusy   = $false       # 更新进行中：版本行右侧显示「更新中…」且不可点
+$script:verBusyText = '更新中…'  # 进行中的提示文字：内置更新 / 离线更新
 $script:verCanUpdate = $false    # 版本行右侧当前是否为可点的「更新版本」
 $script:tickCount = 0
 
@@ -1064,7 +1067,7 @@ if ($PickDir) {
 }
 
 # 首次启动（或保存的位置已失效）时，弹出「选择安装位置」向导，选好后记住
-if (-not ($SelfTest -or $PickZip -or $CheckVersion) -and -not $script:InstallDirFromArg) {
+if (-not ($SelfTest -or $PickZip -or $CheckVersion -or $TryBuiltinUpdate) -and -not $script:InstallDirFromArg) {
     $saved = Get-SavedInstallDir
     if (Test-AdgInstallDir $saved) {
         $InstallDir = $saved
@@ -1272,6 +1275,7 @@ function Do-UIAction([string]$act) {
 }
 
 function Show-PasswordDialog {
+    param([string]$Purpose = '「暂停保护」')
     $d = New-Object System.Windows.Forms.Form
     $d.Text            = '验证面板密码'
     $d.AutoScaleMode   = [System.Windows.Forms.AutoScaleMode]::None
@@ -1284,7 +1288,7 @@ function Show-PasswordDialog {
     $d.Font            = $fBody
     try { $d.Icon = $script:form.Icon } catch { }
 
-    $null = New-Label '首次使用「暂停保护」需要验证一次面板密码，' 20 16 320 20 $fSmall $cSub $d
+    $null = New-Label ("首次使用$Purpose需要验证一次面板密码，") 20 16 320 20 $fSmall $cSub $d
     $null = New-Label '密码会加密保存在本机，之后不再询问。' 20 36 320 20 $fSmall $cSub $d
     $null = New-Label '密码' 20 70 40 24 $fBody $cText $d
 
@@ -1317,7 +1321,7 @@ function Toggle-Protection {
 
     $cred = Get-SavedCred
     if (-not $cred) {
-        $pwd = Show-PasswordDialog
+        $pwd = Show-PasswordDialog '「暂停保护」'
         if (-not $pwd) { return }
         $secure = ConvertTo-SecureString $pwd -AsPlainText -Force
         $cred = New-Object System.Management.Automation.PSCredential('admin', $secure)
@@ -1356,7 +1360,7 @@ function Update-VersionUI {
     if ($null -eq $script:lblLatest -or $null -eq $script:lblVerAct) { return }
 
     if ($script:verBusy) {
-        Set-VerAction '更新中…' $cSub $false
+        Set-VerAction $script:verBusyText $cSub $false
         return
     }
 
@@ -1389,21 +1393,160 @@ function Update-VersionUI {
     }
 }
 
-# ---- 尝试更新 ----
-# 优先用本地安装包（离线）：面板内置的在线更新要下载 11 MB，
-# 本机这条连接会被中途掐断，几乎必然失败，所以只作为兜底。
-function Invoke-UpdateAttempt {
-    # 已经确认是最新版就别折腾了
-    if ($script:verState -eq 'done' -and $script:verLatest) {
-        if ((Compare-Version $script:verLatest $script:Version) -le 0) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "当前已经是 $($script:Version)，是最新版本，无需更新。",
-                '无需更新', 'OK', 'Information') | Out-Null
-            return
+# ---- 更新 ----
+# 优先级：① 先调用 AdGuard Home 自己的在线更新（与 Web 面板「立即更新」同一套接口）
+#         ② 内置更新不可用 / 失败 → 提示并打开 GitHub 发布页让用户自己下载 zip
+#         ③ 下载完回来选择 zip → 离线更新脚本（备份 + 替换 + 失败回滚）
+
+function Get-ApiStatusCode($err) {
+    try {
+        if ($null -ne $err.Exception.Response -and $null -ne $err.Exception.Response.StatusCode) {
+            return [int]$err.Exception.Response.StatusCode
         }
+    } catch { }
+    return 0
+}
+
+# 从错误响应里取出 AdGuard Home 返回的说明文字（aghhttp 写的是纯文本错误）
+function Get-ApiErrorText($err) {
+    try {
+        if ($null -ne $err.ErrorDetails -and $err.ErrorDetails.Message) {
+            $t = ([string]$err.ErrorDetails.Message) -replace '<[^>]+>', ' ' -replace '\s+', ' '
+            $t = $t.Trim()
+            if ($t.Length -gt 200) { $t = $t.Substring(0, 200) + '…' }
+            if ($t) { return $t }
+        }
+    } catch { }
+    try { return [string]$err.Exception.Message } catch { return '未知错误' }
+}
+
+# 调用 AdGuard Home 自己的更新流程：
+#   1) POST /control/version.json {recheck_now:true} 让它自己重新检查版本（会同时刷新它内部的待更新版本）
+#   2) POST /control/update 触发下载、校验、替换；该请求会阻塞到更新完成才返回，失败时返回 500 + 错误文字
+# 返回 @{ Ok; Message; ReleaseUrl; NewVersion }
+function Invoke-AdgBuiltinUpdate {
+    $res = @{
+        Ok         = $false
+        Message    = ''
+        ReleaseUrl = 'https://github.com/AdguardTeam/AdGuardHome/releases/latest'
+        NewVersion = ''
     }
 
-    # 让用户自己挑安装包（不再自动取默认路径）
+    if ((Get-SvcState) -ne 'Running') {
+        $res.Message = 'AdGuard Home 服务未在运行，无法调用内置更新'
+        return $res
+    }
+
+    # 内置更新接口需要面板密码（Basic 认证）：已保存过就直接用，否则问一次
+    $cred = Get-SavedCred
+    $freshCred = $false
+    if (-not $cred) {
+        $pwd = Show-PasswordDialog '「内置更新」'
+        if (-not $pwd) { $res.Message = '没有验证面板密码，无法调用内置更新'; return $res }
+        $secure = ConvertTo-SecureString $pwd -AsPlainText -Force
+        $cred = New-Object System.Management.Automation.PSCredential('admin', $secure)
+        $freshCred = $true
+    }
+
+    $oldVer = $script:Version
+    $vinfo = $null
+    try {
+        $vinfo = Invoke-Api 'POST' '/control/version.json' @{ recheck_now = $true } $cred 20
+    } catch {
+        $e = $_
+        $code = Get-ApiStatusCode $e
+        if ($code -eq 401 -or $code -eq 403) {
+            Remove-Item $CredFile -Force -ErrorAction SilentlyContinue
+            $res.Message = '面板密码验证失败（HTTP ' + $code + '），请重新点击「更新版本」再输入一次'
+        } elseif ($code -ge 500) {
+            $res.Message = 'AdGuard Home 检查更新失败：' + (Get-ApiErrorText $e)
+        } else {
+            $res.Message = '无法连接 AdGuard Home 的更新接口：' + (Get-ApiErrorText $e)
+        }
+        return $res
+    }
+    # 验证通过就把密码存下来，之后「暂停保护」/ 更新都不用再输
+    if ($freshCred) { try { $cred | Export-Clixml -Path $CredFile -Force } catch { } }
+    $script:apiFail = $false
+
+    # 优先用 AdGuard Home 自己返回的公告链接（指向对应版本的 GitHub Release 页面）
+    if ($vinfo -and $vinfo.announcement_url) {
+        $u = [string]$vinfo.announcement_url
+        if ($u -match '^https://github\.com/AdguardTeam/AdGuardHome/releases') { $res.ReleaseUrl = $u }
+    }
+    if ($vinfo -and $vinfo.disabled) {
+        $res.Message = 'AdGuard Home 已禁用更新功能'
+        return $res
+    }
+    $newVer = ''
+    if ($vinfo -and $vinfo.new_version) { $newVer = [string]$vinfo.new_version }
+    $res.NewVersion = $newVer
+    if (-not $newVer -or (Compare-Version $newVer $oldVer) -le 0) {
+        $res.Message = 'AdGuard Home 自己检查后没有发现比当前 ' + $oldVer + ' 更新的版本'
+        return $res
+    }
+    if ($null -ne $vinfo.can_autoupdate -and -not [bool]$vinfo.can_autoupdate) {
+        $res.Message = 'AdGuard Home 表示当前环境不允许自动更新（can_autoupdate=false）'
+        return $res
+    }
+
+    # 真正开始更新：下载、解包、校验配置、备份、替换，全部在这一次请求里完成
+    try {
+        $null = Invoke-Api 'POST' '/control/update' $null $cred 60
+    } catch {
+        $e = $_
+        $code = Get-ApiStatusCode $e
+        $detail = Get-ApiErrorText $e
+        if ($code -eq 401 -or $code -eq 403) {
+            Remove-Item $CredFile -Force -ErrorAction SilentlyContinue
+            $res.Message = '面板密码验证失败（HTTP ' + $code + '）'
+        } elseif ($code -eq 400) {
+            $res.Message = 'AdGuard Home 拒绝了更新请求：' + $detail
+        } elseif ($code -gt 0) {
+            $res.Message = '内置更新失败（HTTP ' + $code + '）：' + $detail
+        } else {
+            $res.Message = '内置更新失败：' + $detail
+        }
+        return $res
+    }
+
+    # 接口返回 200 后 AdGuard Home 会自己重启服务，等新版本真正上线
+    $deadline = (Get-Date).AddSeconds(45)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 1000
+        try {
+            $st = Invoke-Api 'GET' '/control/status' $null $cred 5
+            $sv = ''
+            if ($st -and $st.version) { $sv = [string]$st.version }
+            if ($sv -and (Compare-Version $sv $oldVer) -gt 0) {
+                $res.Ok         = $true
+                $res.NewVersion = $sv
+                $res.Message    = '已更新到 ' + $sv
+                return $res
+            }
+        } catch { }
+    }
+    $res.Message = '内置更新接口返回成功，但 45 秒内没有等到新版本上线，请稍后点「检查更新」确认'
+    return $res
+}
+
+# 手动路径：打开 GitHub 发布页 → 用户自己下载 zip → 回来选 zip → 离线更新
+function Invoke-ManualUpdateFlow([string]$ReleaseUrl = '') {
+    if (-not $ReleaseUrl) { $ReleaseUrl = 'https://github.com/AdguardTeam/AdGuardHome/releases/latest' }
+    try {
+        Start-Process $ReleaseUrl
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show(
+            "无法自动打开浏览器：`n$($_.Exception.Message)`n`n可以手动访问：`n$ReleaseUrl",
+            '打开失败', 'OK', 'Warning') | Out-Null
+    }
+
+    $go = [System.Windows.Forms.MessageBox]::Show(
+        "已打开 GitHub 发布页（Release）。`n请在浏览器里下载 Windows 版安装包（一般叫 AdGuardHome_windows_amd64.zip）。`n`n下载完成后点击「确定」，选择刚下载的 zip 文件进行更新；还没下载好也可以先点「取消」。",
+        '下载安装包', 'OKCancel', 'Information', 'Button1')
+    if ($go -ne [System.Windows.Forms.DialogResult]::OK) { return }
+
+    # 让用户自己挑安装包（不自动取默认路径）
     $zip = Select-UpdatePackage
     if (-not $zip) { return }        # 取消选择，什么都不做
 
@@ -1438,8 +1581,73 @@ function Invoke-UpdateAttempt {
         return
     }
     $script:verBusy = $true
+    $script:verBusyText = '更新中…'
     $null = Update-VersionUI
     $script:timer.Start()
+}
+
+function Invoke-UpdateAttempt {
+    # 已经确认是最新版就别折腾了
+    if ($script:verState -eq 'done' -and $script:verLatest) {
+        if ((Compare-Version $script:verLatest $script:Version) -le 0) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "当前已经是 $($script:Version)，是最新版本，无需更新。",
+                '无需更新', 'OK', 'Information') | Out-Null
+            return
+        }
+    }
+
+    # 第一优先级：AdGuard Home 自己的在线更新
+    $script:verBusy = $true
+    $script:verBusyText = '内置更新中…'
+    $null = Update-VersionUI
+    [System.Windows.Forms.Application]::DoEvents()
+    $builtin = $null
+    try {
+        $builtin = Invoke-AdgBuiltinUpdate
+    } finally {
+        $script:verBusy = $false
+        $script:verBusyText = '更新中…'
+        $null = Update-VersionUI
+    }
+    if ($builtin -and $builtin.Ok) {
+        if ($builtin.NewVersion) {
+            $script:Version = $builtin.NewVersion
+            if ($null -ne $script:lblCurVer) { $script:lblCurVer.Text = $script:Version }
+        }
+        $null = Update-VersionUI
+        Start-VersionCheck
+        Refresh-UI
+        [System.Windows.Forms.MessageBox]::Show(
+            "AdGuard Home 内置更新成功，当前版本：$($script:Version)。",
+            '更新完成', 'OK', 'Information') | Out-Null
+        return
+    }
+
+    # 内置更新不可用 / 失败：提示并打开 GitHub 发布页，让用户自己下载 zip
+    $why = '未知原因'
+    $relUrl = 'https://github.com/AdguardTeam/AdGuardHome/releases/latest'
+    if ($builtin) {
+        if ($builtin.Message) { $why = $builtin.Message }
+        if ($builtin.ReleaseUrl) { $relUrl = $builtin.ReleaseUrl }
+    }
+    $r = [System.Windows.Forms.MessageBox]::Show(
+        "AdGuard Home 内置更新没有成功：`n$why`n`n是否打开 GitHub 发布页，自己下载最新安装包？`n下载完成后，再回到这里选择 zip 文件进行离线更新。",
+        '内置更新不可用', 'YesNo', 'Warning', 'Button1')
+    if ($r -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+
+    Invoke-ManualUpdateFlow $relUrl
+}
+
+# 命令行：无界面试一次内置更新并打印结果（排障 / 脚本调用用；有新版本时会真的执行内置更新）
+if ($TryBuiltinUpdate) {
+    $br = Invoke-AdgBuiltinUpdate
+    Write-Output ('当前版本 : ' + $script:Version)
+    Write-Output ('执行结果 : ' + $(if ($br.Ok) { '成功' } else { '未完成' }))
+    Write-Output ('说明     : ' + $br.Message)
+    if ($br.NewVersion) { Write-Output ('目标/新版本: ' + $br.NewVersion) }
+    Write-Output ('发布页   : ' + $br.ReleaseUrl)
+    if ($br.Ok) { exit 0 } else { exit 1 }
 }
 
 # ---- 更改安装位置（主界面「安装位置」一行右侧的「更改…」）----

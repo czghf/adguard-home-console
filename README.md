@@ -1,6 +1,6 @@
 # AdGuard Home 控制台
 
-一个轻量的 Windows 桌面控制面板，用来管理以 Windows 服务方式运行的 [AdGuard Home](https://github.com/AdguardTeam/AdGuardHome)：启动 / 停止 / 重启服务、查看运行状态、暂停广告过滤、检查版本与离线更新。纯 PowerShell + WinForms，无需安装任何依赖。
+一个轻量的 Windows 桌面控制面板，用来管理以 Windows 服务方式运行的 [AdGuard Home](https://github.com/AdguardTeam/AdGuardHome)：启动 / 停止 / 重启服务、查看运行状态、暂停广告过滤、检查版本与更新。纯 PowerShell + WinForms，无需安装任何依赖。
 
 > **非官方项目**：本项目是第三方开源工具，与 AdGuard Software Ltd. 无关，未使用其官方图标或标识。名称中的 "AdGuard Home" 仅用于说明兼容的软件。
 
@@ -14,7 +14,7 @@
 - **停止前警告**：当本机 DNS 指向 `127.0.0.1` 时，停止服务会导致无法解析域名，面板会先提示可改用「暂停保护」
 - **暂停 / 恢复保护**：调用 AdGuard Home API 开关广告过滤，网络不受影响；首次使用需要输入一次 Web 面板密码（用户名 `admin`），密码经 Windows DPAPI 加密后保存在本机 `%LOCALAPPDATA%\AdGuardHomeControl\cred.dat`
 - **版本检测**：打开面板时自动检测最新版本（读取官方 `version.json`，不下载安装包）
-- **离线更新**：检测到新版本后，版本行的「已是最新」会变成可点击的「更新版本」，点击后弹出文件选择框，选择本地下载好的官方 zip 安装包；更新脚本会校验、备份、替换并支持失败自动回滚
+- **更新（内置优先）**：检测到新版本后，版本行的「已是最新」会变成可点击的「更新版本」。点击后先调用 AdGuard Home 自己的在线更新接口；只有内置更新不可用或失败时，才提示并打开 GitHub 发布页让用户自己下载 zip，下载完回来选择 zip 进行离线更新（带校验、备份与失败自动回滚）
 - **高分屏支持**：声明 DPI 感知 + 按比例布局，100% / 125% / 150% / 200% 缩放下文字与图标保持清晰
 - **无黑窗启动器**：`build/` 可将主脚本编译为 GUI 子系统 exe，双击时不出现任何命令行窗口
 
@@ -65,12 +65,28 @@ AdGuardHomeConsole.ps1 -Diagnose                             # DPI、图标等�
 AdGuardHomeConsole.ps1 -CheckVersion                         # 检测版本（无界面）
 AdGuardHomeConsole.ps1 -PickZip                              # 只弹出安装包选择框并打印结果
 AdGuardHomeConsole.ps1 -PickDir [-Shot dlg.png]              # 只弹出安装位置选择框并打印结果（加 -Shot 截图后退出）
+AdGuardHomeConsole.ps1 -TryBuiltinUpdate                     # 无界面试一次 AdGuard Home 内置更新并打印结果
 AdGuardHomeConsole.ps1 -SelfTest -Shot out.png -ForceScale 1.5
 AdGuardHomeConsole.ps1 -SelfTest -MockLatest v1.0.1 -Shot out.png
 AdGuardHomeConsole.ps1 -Trace                                # 把排障时序写入 %TEMP%\adguard-console-trace.log
 ```
 
 `-Action`、`-PickZip`、`-CheckVersion`、`-Diagnose` 等模式都不创建窗口，适合脚本化调用。
+
+## 更新流程（内置优先，失败再手动离线）
+
+点击版本行右侧的「更新版本」后，按以下顺序执行：
+
+1. **调用 AdGuard Home 自己的更新**
+   - 先请求 `POST /control/version.json`（`recheck_now: true`）让 AdGuard Home 自己重新检查可用版本
+   - 再请求 `POST /control/update`，由 AdGuard Home 自己完成下载、校验、替换并重启服务（与 Web 面板「立即更新」是同一套接口；需要面板密码，若之前保存过 `cred.dat` 则无需再次输入）
+   - 更新请求返回后最多等待 45 秒，确认新版本已上线才算成功
+2. **内置更新不可用 / 失败时**
+   - 弹窗说明原因（例如下载中断、服务未运行、已禁用自动更新等）
+   - 询问是否打开 GitHub 发布页（优先使用 AdGuard Home 返回的对应版本 Release 链接，否则用 `releases/latest`）；确认后由程序用默认浏览器打开，用户自行下载 Windows 版 zip 安装包
+   - 用户下载完成后回来点「确定」，弹出文件选择框选择刚下载的 zip
+3. **离线更新**
+   - 校验 zip 内是否含 `AdGuardHome.exe` → 二次确认 → 以管理员身份运行 `Update-AdGuardHome.ps1 -Zip <zip> -InstallDir <安装位置>`，备份、替换并在失败时自动回滚
 
 ## 离线更新脚本
 
