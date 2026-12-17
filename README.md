@@ -8,6 +8,7 @@
 
 ## 功能
 
+- **首次运行选择安装位置**：像安装向导一样选择 AdGuard Home 目录并记住，主界面可随时更改（详见下文）
 - **服务状态**：运行状态、PID、内存占用、运行时长，每 4 秒自动刷新
 - **服务操作**：启动 / 停止 / 重启，按需请求管理员权限（UAC）
 - **停止前警告**：当本机 DNS 指向 `127.0.0.1` 时，停止服务会导致无法解析域名，面板会先提示可改用「暂停保护」
@@ -39,14 +40,20 @@ powershell -ExecutionPolicy Bypass -File .\build\build.ps1
 
 构建产物输出到 `dist\`，双击 `dist\AdGuardHomeConsole.exe` 即可。该目录是自包含的，可以整体复制到任意位置使用。
 
-## 安装目录与路径探测
+## 安装位置：首次运行自己选（类似安装向导）
 
-脚本不再写死安装路径或下载目录。安装目录按以下优先级自动探测：
+脚本不写死任何本机路径。**首次启动时**会弹出「选择安装位置」对话框，让你自己选择 AdGuard Home 所在的文件夹（即包含 `AdGuardHome.exe` 的目录），就像安装软件时选择安装目录一样：
 
-1. 命令行参数 `-InstallDir "C:\Path\To\AdGuardHome"`
-2. 环境变量 `ADGUARD_HOME`
-3. Windows 服务 `AdGuardHome` 登记的 `PathName` 所在目录
-4. 常见目录：`%ProgramFiles%\AdGuardHome`、`%ProgramFiles(x86)%\AdGuardHome`、`%LOCALAPPDATA%\AdGuardHome`
+- 对话框会预填一个建议路径（依次取环境变量 `ADGUARD_HOME`、Windows 服务登记的路径、常见安装目录），可以直接确认，也可以输入路径或点「浏览…」另选
+- 所选目录必须包含 `AdGuardHome.exe`，否则「确定」不可点，并在下方给出提示
+- 如果所选目录与 Windows 服务登记的路径不一致，会提示版本 / 日志可能读不到正在运行的服务
+- 选好后保存到 `%LOCALAPPDATA%\AdGuardHomeControl\installdir.txt`，以后打开不再询问
+- 已保存的位置失效（例如文件夹被移动）时，会重新弹出对话框让你选
+- 主界面信息卡第一行显示当前「安装位置」，点右侧的「更改…」可随时重新选择；下次离线更新也会沿用这个位置
+
+![选择安装位置](docs/installdir-dialog.png)
+
+命令行 / 无界面模式的解析顺序：`-InstallDir` 参数 → 已保存的位置（有效时）→ 建议路径。`-SelfTest` 不会弹选择框。
 
 选择安装包时的起始目录按以下优先级：上次选择过的目录 → 下载文件夹（支持被重定向到其他盘的情况）→ 桌面 → 脚本所在目录。
 
@@ -57,6 +64,7 @@ AdGuardHomeConsole.ps1 -Action start|stop|restart|status     # 无界面操作�
 AdGuardHomeConsole.ps1 -Diagnose                             # DPI、图标等诊断信息
 AdGuardHomeConsole.ps1 -CheckVersion                         # 检测版本（无界面）
 AdGuardHomeConsole.ps1 -PickZip                              # 只弹出安装包选择框并打印结果
+AdGuardHomeConsole.ps1 -PickDir [-Shot dlg.png]              # 只弹出安装位置选择框并打印结果（加 -Shot 截图后退出）
 AdGuardHomeConsole.ps1 -SelfTest -Shot out.png -ForceScale 1.5
 AdGuardHomeConsole.ps1 -SelfTest -MockLatest v1.0.1 -Shot out.png
 AdGuardHomeConsole.ps1 -Trace                                # 把排障时序写入 %TEMP%\adguard-console-trace.log

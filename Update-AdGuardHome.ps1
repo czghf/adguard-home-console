@@ -23,11 +23,24 @@ $ExeName = 'AdGuardHome.exe'
 $YamlName = 'AdGuardHome.yaml'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 
-# 安装目录探测：-InstallDir 参数 > 环境变量 ADGUARD_HOME > 服务登记的路径 > 常见安装目录
+# 安装目录：-InstallDir 参数 > 控制台保存的位置 > 环境变量 ADGUARD_HOME > 服务登记的路径 > 常见安装目录
+$AppDir = Join-Path $env:LOCALAPPDATA 'AdGuardHomeControl'
+$InstallDirFile = Join-Path $AppDir 'installdir.txt'
+function Get-SavedInstallDir {
+    try {
+        if (Test-Path -LiteralPath $InstallDirFile) {
+            $d = (Get-Content -LiteralPath $InstallDirFile -TotalCount 1 -Encoding UTF8).Trim()
+            if ($d) { return $d }
+        }
+    } catch { }
+    return ''
+}
 function Resolve-InstallDir {
     param([string]$Preferred)
     $cands = New-Object System.Collections.ArrayList
     if ($Preferred) { [void]$cands.Add($Preferred) }
+    $saved = Get-SavedInstallDir
+    if ($saved) { [void]$cands.Add($saved) }
     if ($env:ADGUARD_HOME) { [void]$cands.Add($env:ADGUARD_HOME) }
     try {
         $svc = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
@@ -42,9 +55,12 @@ function Resolve-InstallDir {
     if (${env:ProgramFiles(x86)}) { [void]$cands.Add((Join-Path ${env:ProgramFiles(x86)} 'AdGuardHome')) }
     if ($env:LOCALAPPDATA) { [void]$cands.Add((Join-Path $env:LOCALAPPDATA 'AdGuardHome')) }
     foreach ($c in $cands) {
-        if ($c -and (Test-Path -LiteralPath (Join-Path $c 'AdGuardHome.exe'))) {
-            return (Resolve-Path -LiteralPath $c).Path
-        }
+        if (-not $c) { continue }
+        try {
+            if (Test-Path -LiteralPath ([System.IO.Path]::Combine($c, 'AdGuardHome.exe')) -PathType Leaf) {
+                return (Resolve-Path -LiteralPath $c).Path
+            }
+        } catch { }
     }
     if ($Preferred) { return $Preferred }
     return ''
@@ -171,7 +187,7 @@ if (-not (Test-Admin)) {
 # ---------- 2. 基本检查 ----------
 Write-Step '2/8  检查安装目录与压缩包'
 if (-not $InstallDir) {
-    Write-Err '未找到 AdGuard Home 安装目录，请用 -InstallDir 或环境变量 ADGUARD_HOME 指定'
+    Write-Err '未找到 AdGuard Home 安装目录：请先在控制台里选择安装位置，或用 -InstallDir 参数 / 环境变量 ADGUARD_HOME 指定'
     Read-Host '按回车退出'; exit 1
 }
 $curExe = Join-Path $InstallDir $ExeName

@@ -8,12 +8,17 @@
       powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -Diagnose
       powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -CheckVersion
       powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -PickZip
+      powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -PickDir [-Shot dlg.png]
       powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -Trace      （写排障追踪到 %TEMP%）
       powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -SelfTest -Shot x.png -ForceScale 1.5
       powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -SelfTest -MockLatest v1.0.1 -Shot x.png
 
-    安装目录默认自动探测（服务路径 / 常见目录），也可显式指定：
-      -InstallDir "C:\Program Files\AdGuardHome"   或设置环境变量 ADGUARD_HOME
+    安装位置（类似安装软件时选择安装目录）：
+      首次启动、或保存的位置已失效时，会弹出「选择安装位置」对话框让用户选择包含
+      AdGuardHome.exe 的文件夹，并保存到 %LOCALAPPDATA%\AdGuardHomeControl\installdir.txt。
+      之后可在主界面「安装位置」一行点击「更改…」重新选择。
+      命令行仍可用 -InstallDir "C:\Program Files\AdGuardHome" 临时指定（不保存），
+      或设置环境变量 ADGUARD_HOME 作为对话框的建议路径。
 #>
 param(
     [string]$Action = 'gui',
@@ -22,6 +27,7 @@ param(
     [switch]$Diagnose,
     [switch]$CheckVersion,
     [switch]$PickZip,
+    [switch]$PickDir,
     [switch]$Trace,
     [string]$Shot = '',
     [double]$ForceScale = 0,
@@ -38,35 +44,74 @@ $ScriptDir   = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $M
 $AppDir      = Join-Path $env:LOCALAPPDATA 'AdGuardHomeControl'   # 运行时数据：密码凭据、上次目录
 $CredFile    = Join-Path $AppDir 'cred.dat'
 $LastZipFile = Join-Path $AppDir 'lastzip.txt'   # 记住上次选安装包的目录
+$InstallDirFile = Join-Path $AppDir 'installdir.txt'   # 用户选定的 AdGuard Home 安装位置
 $IconDir     = Join-Path $ScriptDir 'icons'
 $LogoPng     = Join-Path $IconDir 'logo.png'
 $IcoPath     = Join-Path $IconDir 'app.ico'
 
-# 安装目录探测：-InstallDir 参数 > 环境变量 ADGUARD_HOME > 服务登记的路径 > 常见安装目录
-function Resolve-InstallDir {
-    param([string]$Preferred)
-    $cands = New-Object System.Collections.ArrayList
-    if ($Preferred) { [void]$cands.Add($Preferred) }
-    if ($env:ADGUARD_HOME) { [void]$cands.Add($env:ADGUARD_HOME) }
+# ---------- 安装位置：由用户选择并记住，不写死路径 ----------
+$script:InstallDirFromArg = [bool]$InstallDir
+
+function Get-SavedInstallDir {
+    try {
+        if (Test-Path -LiteralPath $InstallDirFile) {
+            $d = (Get-Content -LiteralPath $InstallDirFile -TotalCount 1 -Encoding UTF8).Trim()
+            if ($d) { return $d }
+        }
+    } catch { }
+    return ''
+}
+
+function Save-InstallDir([string]$dir) {
+    try {
+        if (-not (Test-Path -LiteralPath $AppDir)) { New-Item -ItemType Directory -Path $AppDir -Force | Out-Null }
+        Set-Content -LiteralPath $InstallDirFile -Value $dir -Encoding UTF8
+    } catch { }
+}
+
+function Test-AdgInstallDir([string]$dir) {
+    if (-not $dir) { return $false }
+    try { return (Test-Path -LiteralPath ([System.IO.Path]::Combine($dir, 'AdGuardHome.exe')) -PathType Leaf) } catch { return $false }
+}
+
+# 读取 Windows 服务登记的 exe 路径：只用于给出建议路径和一致性提示，不会自动采用
+function Get-ServiceInstallDir {
     try {
         $svc = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
         if ($svc -and $svc.PathName) {
             $p = $svc.PathName.Trim()
             if ($p -match '^"([^"]+)"') { $p = $Matches[1] }
             elseif ($p -match '^(.*?\.exe)(\s|$)') { $p = $Matches[1] }
-            if ($p) { [void]$cands.Add((Split-Path -Parent $p)) }
+            if ($p) { return (Split-Path -Parent $p) }
         }
     } catch { }
+    return ''
+}
+
+# 对话框预填的建议路径：环境变量 > 服务登记目录 > 常见目录（仅作参考）
+function Get-InstallDirHint {
+    $cands = New-Object System.Collections.ArrayList
+    if ($env:ADGUARD_HOME) { [void]$cands.Add($env:ADGUARD_HOME) }
+    $svcDir = Get-ServiceInstallDir
+    if ($svcDir) { [void]$cands.Add($svcDir) }
     if ($env:ProgramFiles) { [void]$cands.Add((Join-Path $env:ProgramFiles 'AdGuardHome')) }
     if (${env:ProgramFiles(x86)}) { [void]$cands.Add((Join-Path ${env:ProgramFiles(x86)} 'AdGuardHome')) }
     if ($env:LOCALAPPDATA) { [void]$cands.Add((Join-Path $env:LOCALAPPDATA 'AdGuardHome')) }
     foreach ($c in $cands) {
-        if ($c -and (Test-Path -LiteralPath (Join-Path $c 'AdGuardHome.exe'))) {
-            return (Resolve-Path -LiteralPath $c).Path
+        if (Test-AdgInstallDir $c) {
+            try { return (Resolve-Path -LiteralPath $c).Path } catch { return $c }
         }
     }
-    if ($Preferred) { return $Preferred }
+    if ($svcDir) { return $svcDir }
     return ''
+}
+
+# 无界面模式 / 自检时的解析顺序：-InstallDir 参数 > 已保存位置（须有效）> 建议路径
+function Resolve-InstallDir([string]$Preferred) {
+    if ($Preferred) { return $Preferred }
+    $saved = Get-SavedInstallDir
+    if (Test-AdgInstallDir $saved) { return $saved }
+    return (Get-InstallDirHint)
 }
 $InstallDir = Resolve-InstallDir $InstallDir
 $LogFile    = if ($InstallDir) { Join-Path $InstallDir 'AdGuardHome.log' } else { '' }
@@ -807,7 +852,7 @@ if ($SelfTest) {
 $script:form = New-Object System.Windows.Forms.Form
 $script:form.Text            = 'AdGuard Home 控制台'
 $script:form.AutoScaleMode   = [System.Windows.Forms.AutoScaleMode]::None
-$script:form.ClientSize      = New-Object System.Drawing.Size((S 500), (S 596))
+$script:form.ClientSize      = New-Object System.Drawing.Size((S 500), (S 624))
 $script:form.StartPosition   = 'CenterScreen'
 $script:form.FormBorderStyle = 'FixedSingle'
 $script:form.MaximizeBox     = $false
@@ -863,6 +908,179 @@ function New-Button([string]$text, [double]$x, [double]$y, [double]$w, [double]$
     return $b
 }
 
+# ============================================================
+#  「选择安装位置」对话框（类似安装向导里的选择安装目录）
+# ============================================================
+function Update-InstallDirDialogState {
+    if ($null -eq $script:dirDlgTb) { return }
+    $t = ([string]$script:dirDlgTb.Text).Trim().Trim('"')
+    $ok = $false
+    $msg = '请选择或输入包含 AdGuardHome.exe 的文件夹'
+    $col = $cSub
+    if ($t) {
+        if (-not (Test-Path -LiteralPath $t -PathType Container)) {
+            $msg = '文件夹不存在，请检查路径是否写错'
+            $col = $cRed
+        } elseif (-not (Test-Path -LiteralPath ([System.IO.Path]::Combine($t, 'AdGuardHome.exe')) -PathType Leaf)) {
+            $msg = '这个文件夹里没有 AdGuardHome.exe，请重新选择'
+            $col = $cRed
+        } else {
+            $ok = $true
+            $col = $cGreen
+            if (Test-Path -LiteralPath ([System.IO.Path]::Combine($t, 'AdGuardHome.yaml')) -PathType Leaf) {
+                $msg = '已找到 AdGuardHome.exe 和 AdGuardHome.yaml'
+            } else {
+                $msg = '已找到 AdGuardHome.exe（该目录下未见 AdGuardHome.yaml）'
+            }
+        }
+    }
+    $script:dirDlgHint.Text      = $msg
+    $script:dirDlgHint.ForeColor = $col
+    $script:dirDlgOk.Enabled     = $ok
+
+    $note = ''
+    if ($t) {
+        $svcDir = Get-ServiceInstallDir
+        if ($svcDir) {
+            $a = $t.TrimEnd('\').ToLowerInvariant()
+            $b = $svcDir.TrimEnd('\').ToLowerInvariant()
+            if ($a -ne $b) {
+                $note = "提示：Windows 服务 $ServiceName 当前登记的路径是 $svcDir`n两者不一致时，版本 / 日志可能读不到正在运行的服务。"
+            }
+        }
+    }
+    $script:dirDlgNote.Text = $note
+}
+
+function Show-InstallDirDialog {
+    param([string]$InitialDir = '', [string]$ShotPath = '')
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $script:dirDlg = $dlg
+    $dlg.Text            = '选择安装位置'
+    $dlg.AutoScaleMode   = [System.Windows.Forms.AutoScaleMode]::None
+    $dlg.ClientSize      = New-Object System.Drawing.Size((S 520), (S 292))
+    $dlg.StartPosition   = 'CenterScreen'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox     = $false
+    $dlg.MinimizeBox     = $false
+    $dlg.BackColor       = [System.Drawing.Color]::White
+    $dlg.Font            = $fBody
+    if (Test-Path $IcoPath) {
+        try { $dlg.Icon = New-Object System.Drawing.Icon($IcoPath) } catch { }
+    }
+
+    $fDlgTitle = New-Font 'Microsoft YaHei UI' 13 ([System.Drawing.FontStyle]::Bold)
+    $null = New-Label '选择 AdGuard Home 的安装位置' 24 18 472 28 $fDlgTitle $cText $dlg
+    $null = New-Label '请选择 AdGuard Home 所在的文件夹（里面应包含 AdGuardHome.exe），就像安装软件时选择安装目录一样。' 24 52 472 38 $fSmall $cSub $dlg
+    $null = New-Label '安装位置' 24 104 64 24 $fBody $cText $dlg
+
+    $script:dirDlgTb = New-Object System.Windows.Forms.TextBox
+    $script:dirDlgTb.Location    = New-Object System.Drawing.Point((S 92), (S 102))
+    $script:dirDlgTb.Size        = New-Object System.Drawing.Size((S 324), (S 26))
+    $script:dirDlgTb.Font        = $fBody
+    $script:dirDlgTb.BorderStyle = 'FixedSingle'
+    $script:dirDlgTb.Text        = $InitialDir
+    $dlg.Controls.Add($script:dirDlgTb)
+
+    $script:dirDlgBrowse = New-Button '浏览…' 424 100 72 30 $cText $cBorder $dlg
+
+    $script:dirDlgHint = New-Label '' 92 136 404 20 $fSmall $cSub $dlg
+    $script:dirDlgNote = New-Label '' 24 166 472 34 $fNote $cSub $dlg
+    $script:dirDlgNote.TextAlign = 'TopLeft'
+
+    $null = New-Label '之后可在主界面「安装位置」一行点击「更改…」重新选择。' 24 246 300 18 $fNote $cSub $dlg
+
+    $script:dirDlgOk     = New-Button '确定' 336 236 76 34 $cGreen ([System.Drawing.Color]::FromArgb(134, 239, 172)) $dlg
+    $script:dirDlgCancel = New-Button '取消' 420 236 76 34 $cText $cBorder $dlg
+    $dlg.AcceptButton = $script:dirDlgOk
+    $dlg.CancelButton = $script:dirDlgCancel
+    $script:dirDlgResult = ''
+
+    $script:dirDlgTb.Add_TextChanged({ Update-InstallDirDialogState })
+    $script:dirDlgBrowse.Add_Click({
+        $fb = New-Object System.Windows.Forms.FolderBrowserDialog
+        $fb.Description         = '选择 AdGuard Home 安装目录（包含 AdGuardHome.exe）'
+        $fb.ShowNewFolderButton = $false
+        $cur = ([string]$script:dirDlgTb.Text).Trim().Trim('"')
+        if ($cur -and (Test-Path -LiteralPath $cur -PathType Container)) { $fb.SelectedPath = $cur }
+        try {
+            if ($fb.ShowDialog($script:dirDlg) -eq [System.Windows.Forms.DialogResult]::OK) {
+                $script:dirDlgTb.Text = $fb.SelectedPath
+            }
+        } finally { $fb.Dispose() }
+    })
+    $script:dirDlgOk.Add_Click({
+        $t = ([string]$script:dirDlgTb.Text).Trim().Trim('"')
+        if (-not (Test-AdgInstallDir $t)) { return }
+        try { $t = (Resolve-Path -LiteralPath $t).Path } catch { }
+        $script:dirDlgResult = $t
+        $script:dirDlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $script:dirDlg.Close()
+    })
+    $script:dirDlgCancel.Add_Click({
+        $script:dirDlgResult = ''
+        $script:dirDlg.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        $script:dirDlg.Close()
+    })
+    $dlg.Add_Shown({
+        try { $script:dirDlgTb.Focus(); $script:dirDlgTb.SelectionStart = $script:dirDlgTb.Text.Length } catch { }
+    })
+
+    Update-InstallDirDialogState
+
+    if ($ShotPath -ne '') {
+        # 仅用于验证：非阻塞显示后截图再关闭
+        $dlg.Show()
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 300
+        [System.Windows.Forms.Application]::DoEvents()
+        $w = $dlg.Width; $h = $dlg.Height
+        $bmp = New-Object System.Drawing.Bitmap($w, $h)
+        $dlg.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle(0, 0, $w, $h)))
+        $bmp.Save($ShotPath, [System.Drawing.Imaging.ImageFormat]::Png)
+        $bmp.Dispose()
+        $dlg.Close()
+    } else {
+        $ownerWin = $script:form
+        if ($null -ne $ownerWin -and $ownerWin.Visible) { [void]$dlg.ShowDialog($ownerWin) }
+        else { [void]$dlg.ShowDialog() }
+    }
+    $res = $script:dirDlgResult
+    $dlg.Dispose()
+    $script:dirDlg = $null; $script:dirDlgTb = $null; $script:dirDlgHint = $null; $script:dirDlgNote = $null
+    $script:dirDlgOk = $null; $script:dirDlgCancel = $null; $script:dirDlgBrowse = $null
+    return $res
+}
+
+# 命令行：只弹出「选择安装位置」框并打印结果；配合 -Shot 可截图后退出（验证对话框布局用）
+if ($PickDir) {
+    $init = Get-SavedInstallDir
+    if (-not (Test-AdgInstallDir $init)) { $init = Get-InstallDirHint }
+    $picked = Show-InstallDirDialog $init $Shot
+    if ($Shot -ne '') { Write-Output ('对话框截图已保存: ' + $Shot) }
+    if ($picked) { Write-Output ('已选择: ' + $picked) } else { Write-Output '未选择（取消或关闭了对话框）' }
+    exit 0
+}
+
+# 首次启动（或保存的位置已失效）时，弹出「选择安装位置」向导，选好后记住
+if (-not ($SelfTest -or $PickZip -or $CheckVersion) -and -not $script:InstallDirFromArg) {
+    $saved = Get-SavedInstallDir
+    if (Test-AdgInstallDir $saved) {
+        $InstallDir = $saved
+    } else {
+        $hint = Get-InstallDirHint
+        if (-not $hint -and $saved) { $hint = $saved }
+        $picked = Show-InstallDirDialog $hint
+        if (-not $picked) { exit 0 }       # 取消选择即退出
+        Save-InstallDir $picked
+        $InstallDir = $picked
+    }
+    $LogFile = Join-Path $InstallDir 'AdGuardHome.log'
+    $ExePath = Join-Path $InstallDir 'AdGuardHome.exe'
+    $script:Version = Get-AgVersion
+}
+
 # ---- 顶部：品牌图标 + 标题 ----
 $logoSize = 44
 if ($null -ne $script:logoImg) {
@@ -898,8 +1116,9 @@ $script:lblState  = New-Label '读取中…' 46 22 340 34 $fState $cText $card1
 $script:lblDetail = New-Label '' 48 56 390 20 $fSmall $cSub $card1
 
 # ---- 信息卡 ----
-$card2 = New-Card 24 190 452 164
+$card2 = New-Card 24 190 452 192
 $infoRows = @(
+    @{ K = '安装位置';     V = $InstallDir },
     @{ K = 'Web 管理面板'; V = "http://127.0.0.1:$WebPort" },
     @{ K = 'DNS 监听端口'; V = '53（TCP / UDP）' },
     @{ K = '开机自启';     V = '自动' },
@@ -913,6 +1132,14 @@ foreach ($row in $infoRows) {
         # 拆成两个标签：左边只放版本号，右边放状态——有新版本时它就变成可点的「更新版本」
         $script:lblLatest = New-Label '—' 150 $ry 76 22 $fBody $cText $card2
         $script:lblVerAct = New-Label $row.V 228 $ry 200 22 $fBody $cSub $card2
+    } elseif ($row.K -eq '安装位置') {
+        $script:lblInstallDir = New-Label $row.V 150 $ry 228 22 $fBody $cText $card2
+        $script:lblInstallDir.AutoEllipsis = $true
+        $script:tip = New-Object System.Windows.Forms.ToolTip
+        $script:tip.SetToolTip($script:lblInstallDir, $row.V)
+        $script:lblChangeDir = New-Label '更改…' 382 $ry 54 22 $fLink $cAmber $card2
+        $script:lblChangeDir.TextAlign = 'MiddleRight'
+        $script:lblChangeDir.Cursor    = [System.Windows.Forms.Cursors]::Hand
     } else {
         $lbl = New-Label $row.V 150 $ry 290 22 $fBody $cText $card2
         if ($row.K -eq '当前版本') { $script:lblCurVer = $lbl }
@@ -921,21 +1148,21 @@ foreach ($row in $infoRows) {
 }
 
 # ---- 保护卡 ----
-$card3 = New-Card 24 366 452 84
+$card3 = New-Card 24 394 452 84
 $null = New-Label '广告过滤保护' 20 12 220 24 $fBold $cText $card3
 $script:lblProt    = New-Label '—' 20 42 250 22 $fBody $cSub $card3
 $script:btnProtect = New-Button '暂停保护' 312 22 120 38 $cText $cBorder $card3
 
 # ---- 操作按钮 ----
-$script:btnStart   = New-Button '启动服务' 24 466 140 42 $cGreen ([System.Drawing.Color]::FromArgb(134, 239, 172)) $null
-$script:btnStop    = New-Button '停止服务' 176 466 140 42 $cRed ([System.Drawing.Color]::FromArgb(252, 165, 165)) $null
-$script:btnRestart = New-Button '重启服务' 328 466 148 42 $cText $cBorder $null
+$script:btnStart   = New-Button '启动服务' 24 494 140 42 $cGreen ([System.Drawing.Color]::FromArgb(134, 239, 172)) $null
+$script:btnStop    = New-Button '停止服务' 176 494 140 42 $cRed ([System.Drawing.Color]::FromArgb(252, 165, 165)) $null
+$script:btnRestart = New-Button '重启服务' 328 494 148 42 $cText $cBorder $null
 
-$script:btnOpen    = New-Button '打开面板' 24 516 140 36 $cText $cBorder $null
-$script:btnLog     = New-Button '查看日志' 176 516 140 36 $cText $cBorder $null
-$script:btnCheck   = New-Button '检查更新' 328 516 148 36 $cText $cBorder $null
+$script:btnOpen    = New-Button '打开面板' 24 544 140 36 $cText $cBorder $null
+$script:btnLog     = New-Button '查看日志' 176 544 140 36 $cText $cBorder $null
+$script:btnCheck   = New-Button '检查更新' 328 544 148 36 $cText $cBorder $null
 
-$null = New-Label '提示：本机 DNS 指向 127.0.0.1，停止服务会导致无法解析域名（上不了网）。' 24 560 452 18 $fNote $cSub $null
+$null = New-Label '提示：本机 DNS 指向 127.0.0.1，停止服务会导致无法解析域名（上不了网）。' 24 588 452 18 $fNote $cSub $null
 
 # ============================================================
 #  交互逻辑
@@ -1203,16 +1430,37 @@ function Invoke-UpdateAttempt {
     $r = [System.Windows.Forms.MessageBox]::Show($msg, '离线更新', 'YesNo', 'Question', 'Button1')
     if ($r -ne [System.Windows.Forms.DialogResult]::Yes) { return }
 
-    $argl = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Zip "{1}"' -f $UpdaterPath, $zip
+    $argl = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Zip "{1}" -InstallDir "{2}"' -f $UpdaterPath, $zip, $script:InstallDir
     try {
         $script:updProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $argl -Verb RunAs -PassThru -ErrorAction Stop
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("无法启动更新进程：`n$($_.Exception.Message)`n`n可以手动双击桌面上的「更新 AdGuard Home.bat」。", '启动失败', 'OK', 'Error') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show("无法启动更新进程：`n$($_.Exception.Message)`n`n可以双击桌面上的「更新 AdGuard Home.bat」。", '启动失败', 'OK', 'Error') | Out-Null
         return
     }
     $script:verBusy = $true
     $null = Update-VersionUI
     $script:timer.Start()
+}
+
+# ---- 更改安装位置（主界面「安装位置」一行右侧的「更改…」）----
+function Change-InstallDir {
+    $picked = Show-InstallDirDialog $script:InstallDir
+    if (-not $picked) { return }
+    if ($picked -eq $script:InstallDir) { return }
+    Save-InstallDir $picked
+    $script:InstallDir = $picked
+    $script:LogFile    = Join-Path $picked 'AdGuardHome.log'
+    $script:ExePath    = Join-Path $picked 'AdGuardHome.exe'
+    if ($null -ne $script:lblInstallDir) {
+        $script:lblInstallDir.Text = $picked
+        if ($null -ne $script:tip) { $script:tip.SetToolTip($script:lblInstallDir, $picked) }
+    }
+    $script:apiFail = $false
+    $script:Version = Get-AgVersion
+    if ($null -ne $script:lblCurVer) { $script:lblCurVer.Text = $script:Version }
+    $null = Update-VersionUI
+    Start-VersionCheck
+    Refresh-UI
 }
 
 # ---- 事件 ----
@@ -1251,6 +1499,18 @@ $script:lblVerAct.Add_MouseLeave({
 $script:lblVerAct.Add_Click({
     if ($script:verBusy -or -not $script:verCanUpdate) { return }
     Invoke-UpdateAttempt
+})
+
+# 安装位置行右侧的「更改…」链接
+$script:lblChangeDir.Add_MouseEnter({
+    $script:lblChangeDir.ForeColor = [System.Drawing.Color]::FromArgb(180, 83, 9)
+})
+$script:lblChangeDir.Add_MouseLeave({
+    $script:lblChangeDir.ForeColor = $cAmber
+})
+$script:lblChangeDir.Add_Click({
+    if ($script:verBusy) { return }
+    Change-InstallDir
 })
 
 $script:btnProtect.Add_Click({ Toggle-Protection })
@@ -1319,6 +1579,9 @@ if ($SelfTest) {
     Start-Sleep -Milliseconds 600
     [System.Windows.Forms.Application]::DoEvents()
     # 把版本行右侧控件的真实状态打印出来，便于验证「可点/不可点」的判定
+    Write-Output ('InstallDir            : ' + $InstallDir)
+    Write-Output ('lblInstallDir.Text    : ' + $script:lblInstallDir.Text)
+    Write-Output ('lblChangeDir.Text     : ' + $script:lblChangeDir.Text)
     Write-Output ('verCanUpdate          : ' + $script:verCanUpdate)
     Write-Output ('lblLatest.Text        : ' + $script:lblLatest.Text)
     Write-Output ('lblVerAct.Text        : ' + $script:lblVerAct.Text)
