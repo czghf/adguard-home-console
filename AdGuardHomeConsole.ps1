@@ -1,0 +1,1350 @@
+﻿<#
+    AdGuard Home 轻量控制台
+
+    启动方式：直接运行本脚本（或 build 生成的 GUI 启动器，无黑窗）
+
+    命令行:
+      powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -Action start|stop|restart|status
+      powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -Diagnose
+      powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -CheckVersion
+      powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -PickZip
+      powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -Trace      （写排障追踪到 %TEMP%）
+      powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -SelfTest -Shot x.png -ForceScale 1.5
+      powershell -ExecutionPolicy Bypass -File AdGuardHomeConsole.ps1 -SelfTest -MockLatest v1.0.1 -Shot x.png
+
+    安装目录默认自动探测（服务路径 / 常见目录），也可显式指定：
+      -InstallDir "C:\Program Files\AdGuardHome"   或设置环境变量 ADGUARD_HOME
+#>
+param(
+    [string]$Action = 'gui',
+    [string]$InstallDir = '',
+    [switch]$SelfTest,
+    [switch]$Diagnose,
+    [switch]$CheckVersion,
+    [switch]$PickZip,
+    [switch]$Trace,
+    [string]$Shot = '',
+    [double]$ForceScale = 0,
+    [string]$MockLatest = '',
+    [switch]$SkipDpi
+)
+
+$ErrorActionPreference = 'Continue'
+
+$ServiceName = 'AdGuardHome'
+$WebPort     = 3000
+$WebUrl      = "http://127.0.0.1:$WebPort"
+$ScriptDir   = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+$AppDir      = Join-Path $env:LOCALAPPDATA 'AdGuardHomeControl'   # 运行时数据：密码凭据、上次目录
+$CredFile    = Join-Path $AppDir 'cred.dat'
+$LastZipFile = Join-Path $AppDir 'lastzip.txt'   # 记住上次选安装包的目录
+$IconDir     = Join-Path $ScriptDir 'icons'
+$LogoPng     = Join-Path $IconDir 'logo.png'
+$IcoPath     = Join-Path $IconDir 'app.ico'
+
+# 安装目录探测：-InstallDir 参数 > 环境变量 ADGUARD_HOME > 服务登记的路径 > 常见安装目录
+function Resolve-InstallDir {
+    param([string]$Preferred)
+    $cands = New-Object System.Collections.ArrayList
+    if ($Preferred) { [void]$cands.Add($Preferred) }
+    if ($env:ADGUARD_HOME) { [void]$cands.Add($env:ADGUARD_HOME) }
+    try {
+        $svc = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
+        if ($svc -and $svc.PathName) {
+            $p = $svc.PathName.Trim()
+            if ($p -match '^"([^"]+)"') { $p = $Matches[1] }
+            elseif ($p -match '^(.*?\.exe)(\s|$)') { $p = $Matches[1] }
+            if ($p) { [void]$cands.Add((Split-Path -Parent $p)) }
+        }
+    } catch { }
+    if ($env:ProgramFiles) { [void]$cands.Add((Join-Path $env:ProgramFiles 'AdGuardHome')) }
+    if (${env:ProgramFiles(x86)}) { [void]$cands.Add((Join-Path ${env:ProgramFiles(x86)} 'AdGuardHome')) }
+    if ($env:LOCALAPPDATA) { [void]$cands.Add((Join-Path $env:LOCALAPPDATA 'AdGuardHome')) }
+    foreach ($c in $cands) {
+        if ($c -and (Test-Path -LiteralPath (Join-Path $c 'AdGuardHome.exe'))) {
+            return (Resolve-Path -LiteralPath $c).Path
+        }
+    }
+    if ($Preferred) { return $Preferred }
+    return ''
+}
+$InstallDir = Resolve-InstallDir $InstallDir
+$LogFile    = if ($InstallDir) { Join-Path $InstallDir 'AdGuardHome.log' } else { '' }
+$ExePath    = if ($InstallDir) { Join-Path $InstallDir 'AdGuardHome.exe' } else { '' }
+
+# 版本检测：与 AdGuard Home 官方 release 渠道同一个清单文件
+$VersionUrl  = 'https://static.adtidy.org/adguardhome/release/version.json'
+$UpdaterPath = Join-Path $ScriptDir 'Update-AdGuardHome.ps1'
+if (-not (Test-Path -LiteralPath $UpdaterPath)) {
+    $alt = Join-Path $AppDir 'Update-AdGuardHome.ps1'
+    if (Test-Path -LiteralPath $alt) { $UpdaterPath = $alt }
+}
+
+# 安装包搜索目录：下载文件夹（含被重定向的位置）、桌面、脚本目录
+function Get-DefaultZipDirs {
+    $list = New-Object System.Collections.ArrayList
+    $dl = ''
+    try {
+        $uf = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction Stop
+        $dl = [Environment]::ExpandEnvironmentVariables([string]$uf.'{374DE290-123F-4565-9164-39C4925E467B}')
+    } catch { }
+    if (-not $dl -and $env:USERPROFILE) { $dl = Join-Path $env:USERPROFILE 'Downloads' }
+    $desk = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'Desktop' } else { '' }
+    foreach ($c in @($dl, $desk, $ScriptDir, $AppDir)) {
+        if ($c -and (Test-Path -LiteralPath $c) -and -not $list.Contains($c)) { [void]$list.Add($c) }
+    }
+    return @($list)
+}
+$ZipSearchDirs = Get-DefaultZipDirs
+
+# 排障追踪（默认关闭，加 -Trace 才写文件）
+$script:TraceFile = Join-Path $env:TEMP 'adguard-console-trace.log'
+function Trace-Line([string]$m) {
+    if (-not $Trace) { return }
+    try {
+        Add-Content -LiteralPath $script:TraceFile -Value ((Get-Date -Format 'HH:mm:ss.fff') + '  ' + $m) -Encoding UTF8
+    } catch { }
+}
+
+foreach ($d in @($AppDir, $IconDir)) {
+    if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+}
+
+# ============================================================
+#  基础函数（无界面依赖）
+# ============================================================
+function Test-Admin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $pr = New-Object Security.Principal.WindowsPrincipal($id)
+    return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-SvcState {
+    $s = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($null -eq $s) { return 'Missing' }
+    return $s.Status.ToString()
+}
+
+function Wait-State([string]$want, [int]$timeoutSec = 25) {
+    $deadline = (Get-Date).AddSeconds($timeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        if ((Get-SvcState) -eq $want) { return $true }
+        Start-Sleep -Milliseconds 400
+    }
+    return ((Get-SvcState) -eq $want)
+}
+
+function Invoke-ServiceAction([string]$act) {
+    if ((Get-SvcState) -eq 'Missing') { throw "没有找到名为 $ServiceName 的服务" }
+    switch ($act) {
+        'start' {
+            if ((Get-SvcState) -eq 'Running') { return $true }
+            Start-Service -Name $ServiceName -ErrorAction Stop
+            return (Wait-State 'Running' 25)
+        }
+        'stop' {
+            if ((Get-SvcState) -ne 'Running') { return $true }
+            Stop-Service -Name $ServiceName -Force -ErrorAction Stop
+            return (Wait-State 'Stopped' 20)
+        }
+        'restart' {
+            if ((Get-SvcState) -eq 'Running') {
+                Stop-Service -Name $ServiceName -Force -ErrorAction Stop
+                $null = Wait-State 'Stopped' 20
+            }
+            Start-Service -Name $ServiceName -ErrorAction Stop
+            return (Wait-State 'Running' 25)
+        }
+        default { throw "未知操作: $act" }
+    }
+}
+
+function Invoke-ElevatedAction([string]$act) {
+    $argLine = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Action {1}' -f $PSCommandPath, $act
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -Verb RunAs -Wait -PassThru -ErrorAction Stop
+    return $p.ExitCode
+}
+
+function Format-Uptime($ts) {
+    $d = (Get-Date) - $ts
+    if ($d.TotalDays -ge 1) { return ('{0} 天 {1} 小时' -f [int]$d.TotalDays, $d.Hours) }
+    if ($d.TotalHours -ge 1) { return ('{0} 小时 {1} 分' -f [int]$d.TotalHours, $d.Minutes) }
+    return ('{0} 分钟' -f [int][Math]::Max(1, $d.TotalMinutes))
+}
+
+function Get-AgVersion {
+    try {
+        if (Test-Path $LogFile) {
+            # 两种来源：启动横幅 "AdGuard Home, version vX.Y.Z" 与 updater 的 "current_version=vX.Y.Z"
+            $hits = Select-String -Path $LogFile `
+                        -Pattern 'AdGuard Home, version (v[0-9]+\.[0-9]+\.[0-9]+)|current_version=(v?[0-9]+\.[0-9]+\.[0-9]+)' `
+                        -ErrorAction SilentlyContinue
+            if ($hits) {
+                $m = $hits[-1].Matches[0]
+                if ($m.Groups[1].Value) { return $m.Groups[1].Value }
+                if ($m.Groups[2].Value) { return 'v' + $m.Groups[2].Value.TrimStart('v') }
+            }
+        }
+    } catch { }
+    return '—'
+}
+
+# ---------- 版本比较与在线检测 ----------
+# 与 AdGuard Home 自己的 updater 同源：读 release 渠道的 version.json。
+# 该地址不走 CDN 大文件下载，只是一个小 JSON，实测 0.5 秒内返回。
+function ConvertTo-VerArray([string]$v) {
+    $s = ("$v").Trim()
+    $s = $s -replace '^[vV]', ''
+    $s = ($s -split '[-+]')[0]
+    $parts = $s -split '\.'
+    $out = @(0, 0, 0)
+    for ($i = 0; $i -lt 3; $i++) {
+        $n = 0
+        if ($i -lt $parts.Length) { [void][int]::TryParse($parts[$i], [ref]$n) }
+        $out[$i] = $n
+    }
+    return $out
+}
+
+function Compare-Version([string]$a, [string]$b) {
+    $pa = ConvertTo-VerArray $a
+    $pb = ConvertTo-VerArray $b
+    for ($i = 0; $i -lt 3; $i++) {
+        if ($pa[$i] -gt $pb[$i]) { return 1 }
+        if ($pa[$i] -lt $pb[$i]) { return -1 }
+    }
+    return 0
+}
+
+function Get-LatestVersionSync([int]$timeoutMs = 8000) {
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($VersionUrl)
+        $req.Method = 'GET'
+        $req.Timeout = $timeoutMs
+        $req.ReadWriteTimeout = $timeoutMs
+        $req.UserAgent = 'AdGuardHomeConsole/1.3'
+        $req.Proxy = $null
+        $resp = $req.GetResponse()
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+        $txt = $sr.ReadToEnd()
+        $sr.Close(); $resp.Close()
+        $j = $txt | ConvertFrom-Json
+        if ($j -and $j.version) { return [string]$j.version }
+        return $null
+    } catch {
+        return $null
+    }
+}
+
+function Get-LogLatestVersion {
+    try {
+        if (Test-Path $LogFile) {
+            $h = Select-String -Path $LogFile -Pattern 'new_version=v?([0-9]+\.[0-9]+\.[0-9]+)' -ErrorAction SilentlyContinue | Select-Object -Last 1
+            if ($h) { return 'v' + $h.Matches[0].Groups[1].Value }
+        }
+    } catch { }
+    return $null
+}
+
+# 异步发起检测，避免卡住界面；结果由定时器轮询取回
+function Start-VersionCheck {
+    $script:verState  = 'checking'
+    $script:verLatest = ''
+    $script:verNote   = ''
+    $script:verAsync  = $null
+    $script:verReq    = $null
+    $script:verStart  = Get-Date
+    Trace-Line 'Start-VersionCheck begin'
+    Update-VersionUI
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($VersionUrl)
+        $req.Method = 'GET'
+        $req.Timeout = 8000
+        $req.ReadWriteTimeout = 8000
+        $req.UserAgent = 'AdGuardHomeConsole/1.3'
+        $req.Proxy = $null
+        $script:verReq   = $req
+        $script:verAsync = $req.BeginGetResponse($null, $null)
+        Trace-Line ('BeginGetResponse ok, type=' + $script:verAsync.GetType().Name)
+        # 主定时器 4 秒才走一格，检测期间另用一个 300ms 的小定时器，点开就能很快看到结果
+        if ($null -ne $script:verTimer) { $script:verTimer.Start() }
+    } catch {
+        $script:verState = 'fail'
+        $script:verNote  = $_.Exception.Message
+        Trace-Line ('BeginGetResponse failed: ' + $_.Exception.Message)
+        Update-VersionUI
+    }
+}
+
+function Complete-VersionCheck {
+    if ($script:verState -ne 'checking') { return }
+    if ($null -eq $script:verAsync) {
+        $script:verState = 'fail'
+        Update-VersionUI
+        return
+    }
+    if (-not $script:verAsync.IsCompleted) {
+        if (((Get-Date) - $script:verStart).TotalSeconds -gt 15) {
+            try { $script:verReq.Abort() } catch { }
+            $script:verState = 'fail'
+            $script:verNote  = '请求超时'
+            $script:verAsync = $null
+            Trace-Line 'check timeout'
+            Update-VersionUI
+        }
+        return
+    }
+    Trace-Line 'async completed, reading body'
+    try {
+        $resp = $script:verReq.EndGetResponse($script:verAsync)
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+        $txt = $sr.ReadToEnd()
+        $sr.Close(); $resp.Close()
+        $j = $txt | ConvertFrom-Json
+        if ($j -and $j.version) {
+            $script:verLatest = [string]$j.version
+            $script:verState  = 'done'
+        } else {
+            $script:verState = 'fail'
+            $script:verNote  = '清单格式无法识别'
+        }
+    } catch {
+        $script:verState = 'fail'
+        $script:verNote  = $_.Exception.Message
+    }
+    $script:verAsync = $null
+    # 网络取不到时退回日志：AdGuard 自己会周期性检测并写入 new_version
+    if ($script:verState -eq 'fail') {
+        $lv = Get-LogLatestVersion
+        if ($lv) {
+            $script:verLatest = $lv
+            $script:verState  = 'done'
+            $script:verNote   = '来自日志'
+        }
+    }
+    Trace-Line ('check result state=' + $script:verState + ' latest=' + $script:verLatest + ' note=' + $script:verNote)
+    Update-VersionUI
+}
+
+function Find-UpdatePackage {
+    foreach ($d in $ZipSearchDirs) {
+        try {
+            if (-not (Test-Path -LiteralPath $d)) { continue }
+            $f = Get-ChildItem -LiteralPath $d -Filter '*AdGuardHome*.zip' -File -ErrorAction SilentlyContinue |
+                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($f) { return [string]$f.FullName }
+        } catch { }
+    }
+    return $null
+}
+
+# ---------- 手动挑选安装包 ----------
+function Get-LastZipDir {
+    try {
+        if (Test-Path -LiteralPath $LastZipFile) {
+            $d = (Get-Content -LiteralPath $LastZipFile -TotalCount 1).Trim()
+            if ($d -and (Test-Path -LiteralPath $d)) { return $d }
+        }
+    } catch { }
+    return ''
+}
+
+function Save-LastZipDir([string]$dir) {
+    try { Set-Content -LiteralPath $LastZipFile -Value $dir -Encoding UTF8 } catch { }
+}
+
+# 让用户自己挑 zip；返回完整路径，取消则返回 $null
+function Select-UpdatePackage {
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Title            = '选择 AdGuard Home 安装包'
+    $dlg.Filter           = '安装包 (*.zip)|*.zip|所有文件 (*.*)|*.*'
+    $dlg.FilterIndex      = 1
+    $dlg.CheckFileExists  = $true
+    $dlg.CheckPathExists  = $true
+    $dlg.Multiselect      = $false
+    $dlg.RestoreDirectory = $true
+    $dlg.FileName         = ''
+
+    # 起始目录：上次选过的 → 自动扫到的安装包所在目录 → 常见下载目录
+    $init = Get-LastZipDir
+    if (-not $init) {
+        $auto = Find-UpdatePackage
+        if ($auto) { $init = Split-Path -Parent $auto }
+    }
+    if (-not $init) {
+        foreach ($d in $ZipSearchDirs) { if (Test-Path -LiteralPath $d) { $init = $d; break } }
+    }
+    if ($init) { $dlg.InitialDirectory = $init }
+
+    $picked = ''
+    try {
+        $res = if ($null -ne $script:form) { $dlg.ShowDialog($script:form) } else { $dlg.ShowDialog() }
+        if ($res -eq [System.Windows.Forms.DialogResult]::OK) { $picked = [string]$dlg.FileName }
+    } catch {
+        # 选择框弹不出来时别静默失败，明确告诉用户还能怎么走
+        [System.Windows.Forms.MessageBox]::Show(
+            "无法打开文件选择框：`n$($_.Exception.Message)`n`n可以双击「更新 AdGuard Home.bat」，那个也会让你选安装包。",
+            '选择失败', 'OK', 'Error') | Out-Null
+        $picked = ''
+    } finally {
+        $dlg.Dispose()
+    }
+    return $picked
+}
+
+# 选完先粗筛一下：压缩包里得有 AdGuardHome.exe，避免拿错文件去升级
+function Test-UpdatePackage([string]$path) {
+    try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop } catch { return '' }
+    try {
+        $z = [System.IO.Compression.ZipFile]::OpenRead($path)
+        try {
+            $hit = $z.Entries | Where-Object { $_.FullName -match '(^|/)AdGuardHome\.exe$' } | Select-Object -First 1
+        } finally { $z.Dispose() }
+        if (-not $hit) { return '这个压缩包里没有找到 AdGuardHome.exe，可能选错了文件。' }
+        return ''
+    } catch {
+        return ('无法打开这个压缩包：' + $_.Exception.Message)
+    }
+}
+
+function Get-SavedCred {
+    if (Test-Path $CredFile) {
+        try { return (Import-Clixml -Path $CredFile) } catch { return $null }
+    }
+    return $null
+}
+
+function Invoke-Api([string]$method, [string]$path, $body, $cred) {
+    $pair = '{0}:{1}' -f $cred.UserName, $cred.GetNetworkCredential().Password
+    $auth = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pair))
+    $p = @{
+        Uri             = $WebUrl + $path
+        Method          = $method
+        Headers         = @{ Authorization = $auth }
+        TimeoutSec      = 5
+        UseBasicParsing = $true
+        ErrorAction     = 'Stop'
+    }
+    if ($null -ne $body) {
+        $p.Body = ($body | ConvertTo-Json -Compress)
+        $p.ContentType = 'application/json'
+    }
+    return (Invoke-RestMethod @p)
+}
+
+function Get-ProtectionState {
+    if ($script:apiFail) { return $null }
+    $cred = Get-SavedCred
+    if (-not $cred) { return $null }
+    try {
+        $s = Invoke-Api 'GET' '/control/status' $null $cred
+        return [bool]$s.protection_enabled
+    } catch {
+        if ("$($_.Exception.Message)" -match '401|403') { $script:apiFail = $true }
+        return $null
+    }
+}
+
+# ============================================================
+#  DPI 感知：必须在创建任何窗口之前调用。
+#  不声明感知时，150% 缩放由系统位图拉伸，文字与图标全部发虚。
+# ============================================================
+function Initialize-DpiAwareness {
+    try {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class AdgDpi
+{
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetProcessDPIAware();
+}
+'@ -ErrorAction Stop
+        return [AdgDpi]::SetProcessDPIAware()
+    } catch {
+        return $false
+    }
+}
+
+# ============================================================
+#  无界面模式
+# ============================================================
+if ($Action -ne 'gui') {
+    if ($Action -eq 'status') {
+        Write-Output (Get-SvcState)
+        exit 0
+    }
+    $ok = $false
+    try { $ok = Invoke-ServiceAction $Action }
+    catch {
+        Write-Output ('错误: ' + $_.Exception.Message)
+        exit 1
+    }
+    if ($ok) { exit 0 } else { exit 1 }
+}
+
+# ============================================================
+#  依赖与缩放基准
+# ============================================================
+$script:dpiAware = $true
+if ($SkipDpi) { $script:dpiAware = $false }
+else { $script:dpiAware = Initialize-DpiAwareness }
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+[System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
+
+$gScreen = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+$script:dpi = $gScreen.DpiX
+$gScreen.Dispose()
+
+$dpiFactor    = $script:dpi / 96.0
+$script:scale = $dpiFactor
+if ($ForceScale -gt 0) { $script:scale = $ForceScale }
+
+$script:fontMul = 1.0
+if ($dpiFactor -gt 0) { $script:fontMul = $script:scale / $dpiFactor }
+
+function S([double]$v) { return [int][Math]::Round($v * $script:scale) }
+
+function New-Font([string]$name, [double]$pt, $style) {
+    $sz = [single]($pt * $script:fontMul)
+    if ($sz -lt 1) { $sz = 1 }
+    if ($null -eq $style) { return (New-Object System.Drawing.Font($name, $sz)) }
+    return (New-Object System.Drawing.Font($name, $sz, $style))
+}
+
+# ============================================================
+#  图标：源图 -> 多尺寸 .ico（高精度降采样，边缘锐利）
+# ============================================================
+function Get-HighQualityBitmap($srcImage, [int]$w, [int]$h) {
+    $bmp = New-Object System.Drawing.Bitmap($w, $h, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CompositingMode    = [System.Drawing.Drawing2D.CompositingMode]::SourceOver
+    $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+    $g.InterpolationMode  = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.PixelOffsetMode    = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.SmoothingMode      = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+    $g.Clear([System.Drawing.Color]::Transparent)
+    $g.DrawImage($srcImage, (New-Object System.Drawing.Rectangle(0, 0, $w, $h)))
+    $g.Dispose()
+    return $bmp
+}
+
+function Get-DibForIcon($bmp) {
+    $w = $bmp.Width
+    $h = $bmp.Height
+    $ms = New-Object System.IO.MemoryStream
+    $bw = New-Object System.IO.BinaryWriter($ms)
+    $bw.Write([int]40); $bw.Write([int]$w); $bw.Write([int]($h * 2))
+    $bw.Write([uint16]1); $bw.Write([uint16]32)
+    $bw.Write([int]0); $bw.Write([int]0); $bw.Write([int]0); $bw.Write([int]0); $bw.Write([int]0); $bw.Write([int]0)
+    for ($y = $h - 1; $y -ge 0; $y--) {
+        for ($x = 0; $x -lt $w; $x++) {
+            $c = $bmp.GetPixel($x, $y)
+            $bw.Write([byte]$c.B); $bw.Write([byte]$c.G); $bw.Write([byte]$c.R); $bw.Write([byte]$c.A)
+        }
+    }
+    $maskStride = [int]([Math]::Ceiling($w / 32.0) * 4)
+    $zero = New-Object byte[] ($maskStride * $h)
+    $bw.Write($zero)
+    $bw.Flush()
+    $bytes = $ms.ToArray()
+    $bw.Dispose(); $ms.Dispose()
+    return ,$bytes
+}
+
+# 逐级折半降采样：先缩到目标的 2 倍以内，最后一次高质量插值，避免小尺寸锯齿
+function Get-DownscaledBitmap($srcImage, [int]$target) {
+    $work = $srcImage
+    $temp = $null
+    while ($work.Width -ge ($target * 2)) {
+        $nw = [int][Math]::Floor($work.Width / 2)
+        if ($nw -lt 1) { break }
+        $tmp = Get-HighQualityBitmap $work $nw $nw
+        if ($null -ne $temp) { $temp.Dispose() }
+        $temp = $tmp
+        $work = $tmp
+    }
+    $final = Get-HighQualityBitmap $work $target $target
+    if ($null -ne $temp) { $temp.Dispose() }
+    return $final
+}
+
+# 白底转透明：只把「从边缘连通」的白色区域变透明，
+# 盾牌内部的白色对勾被绿色包围，不会被误伤
+function Remove-WhiteBackground([string]$srcPath, [string]$dstPath) {
+    $src = [System.Drawing.Bitmap]::FromFile($srcPath)
+    $w = $src.Width
+    $h = $src.Height
+    # 8 位索引图没有 alpha 通道，必须先在 32 位图上处理，否则改动会被丢弃
+    $bmp = New-Object System.Drawing.Bitmap($w, $h, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g0 = [System.Drawing.Graphics]::FromImage($bmp)
+    $g0.CompositingMode = [System.Drawing.Drawing2D.CompositingMode]::SourceCopy
+    $g0.DrawImage($src, 0, 0, $w, $h)
+    $g0.Dispose()
+    $src.Dispose()
+    $rect = New-Object System.Drawing.Rectangle(0, 0, $w, $h)
+    $bd = $bmp.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadWrite, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $stride = $bd.Stride
+    $buf = New-Object byte[] ($stride * $h)
+    [System.Runtime.InteropServices.Marshal]::Copy($bd.Scan0, $buf, 0, $buf.Length)
+
+    $thr = 236
+    $visited = New-Object bool[] ($w * $h)
+    $stack = New-Object 'System.Collections.Generic.Stack[int]'
+
+    # 从四条边界的白色像素开始蔓延
+    $seeds = New-Object System.Collections.ArrayList
+    for ($x = 0; $x -lt $w; $x++) { [void]$seeds.Add($x); [void]$seeds.Add(($h - 1) * $w + $x) }
+    for ($y = 0; $y -lt $h; $y++) { [void]$seeds.Add($y * $w); [void]$seeds.Add($y * $w + $w - 1) }
+
+    foreach ($k in $seeds) {
+        if ($visited[$k]) { continue }
+        $sx = $k % $w
+        $sy = [int](($k - $sx) / $w)
+        $i = $sy * $stride + $sx * 4
+        if ($buf[$i] -ge $thr -and $buf[$i + 1] -ge $thr -and $buf[$i + 2] -ge $thr) {
+            $visited[$k] = $true
+            $stack.Push($k)
+        }
+    }
+
+    while ($stack.Count -gt 0) {
+        $k = $stack.Pop()
+        $cx = $k % $w
+        $cy = [int](($k - $cx) / $w)
+        $rowBase = $cy * $stride
+
+        if ($cx -gt 0) {
+            $nk = $k - 1
+            if (-not $visited[$nk]) {
+                $ni = $rowBase + ($cx - 1) * 4
+                if ($buf[$ni] -ge $thr -and $buf[$ni + 1] -ge $thr -and $buf[$ni + 2] -ge $thr) { $visited[$nk] = $true; $stack.Push($nk) }
+            }
+        }
+        if ($cx -lt ($w - 1)) {
+            $nk = $k + 1
+            if (-not $visited[$nk]) {
+                $ni = $rowBase + ($cx + 1) * 4
+                if ($buf[$ni] -ge $thr -and $buf[$ni + 1] -ge $thr -and $buf[$ni + 2] -ge $thr) { $visited[$nk] = $true; $stack.Push($nk) }
+            }
+        }
+        if ($cy -gt 0) {
+            $nk = $k - $w
+            if (-not $visited[$nk]) {
+                $ni = ($cy - 1) * $stride + $cx * 4
+                if ($buf[$ni] -ge $thr -and $buf[$ni + 1] -ge $thr -and $buf[$ni + 2] -ge $thr) { $visited[$nk] = $true; $stack.Push($nk) }
+            }
+        }
+        if ($cy -lt ($h - 1)) {
+            $nk = $k + $w
+            if (-not $visited[$nk]) {
+                $ni = ($cy + 1) * $stride + $cx * 4
+                if ($buf[$ni] -ge $thr -and $buf[$ni + 1] -ge $thr -and $buf[$ni + 2] -ge $thr) { $visited[$nk] = $true; $stack.Push($nk) }
+            }
+        }
+    }
+
+    for ($k = 0; $k -lt ($w * $h); $k++) {
+        if ($visited[$k]) {
+            $x = $k % $w
+            $y = [int](($k - $x) / $w)
+            $buf[$y * $stride + $x * 4 + 3] = 0
+        }
+    }
+
+    [System.Runtime.InteropServices.Marshal]::Copy($buf, 0, $bd.Scan0, $buf.Length)
+    $bmp.UnlockBits($bd)
+
+    $bmp.Save($dstPath, [System.Drawing.Imaging.ImageFormat]::Png)
+    $bmp.Dispose()
+    return $dstPath
+}
+
+function New-AppIcon([string]$srcPng, [string]$dstIco) {
+    $sizes = @(16, 20, 24, 32, 48, 64, 128)
+    $src = [System.Drawing.Image]::FromFile($srcPng)
+    $entries = @()
+    foreach ($s in $sizes) {
+        $bmp = Get-DownscaledBitmap $src $s
+        $data = Get-DibForIcon $bmp
+        $bmp.Dispose()
+        $entries += ,@{ Size = $s; Data = $data }
+    }
+    $src.Dispose()
+
+    $ms = New-Object System.IO.MemoryStream
+    $bw = New-Object System.IO.BinaryWriter($ms)
+    $bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]$entries.Count)
+    $offset = 6 + 16 * $entries.Count
+    foreach ($e in $entries) {
+        $bw.Write([byte]($e.Size % 256)); $bw.Write([byte]($e.Size % 256))
+        $bw.Write([byte]0); $bw.Write([byte]0)
+        $bw.Write([uint16]1); $bw.Write([uint16]32)
+        $bw.Write([uint32]$e.Data.Length); $bw.Write([uint32]$offset)
+        $offset += $e.Data.Length
+    }
+    foreach ($e in $entries) { $bw.Write($e.Data) }
+    $bw.Flush()
+    [System.IO.File]::WriteAllBytes($dstIco, $ms.ToArray())
+    $bw.Dispose(); $ms.Dispose()
+    return $dstIco
+}
+
+# 项目自带透明背景的 logo.png；窗口图标缺失时用多尺寸算法现场生成 app.ico
+$script:logoImg = $null
+if (Test-Path $LogoPng) {
+    try { $script:logoImg = [System.Drawing.Image]::FromFile($LogoPng) } catch { }
+}
+
+$needIco = $true
+if (Test-Path $IcoPath) {
+    if ((Get-Item $IcoPath).Length -gt 2000) { $needIco = $false }
+}
+if ($needIco -and $null -ne $script:logoImg) {
+    try { $null = New-AppIcon $LogoPng $IcoPath } catch { }
+}
+
+if ($Diagnose) {
+    Write-Output ("DPI 感知启用   : " + $script:dpiAware)
+    Write-Output ("系统 DPI       : " + $script:dpi + "  (" + [int]($dpiFactor * 100) + "%)")
+    Write-Output ("布局缩放比     : " + $script:scale)
+    Write-Output ("字号倍率       : " + [Math]::Round($script:fontMul, 3))
+    if ($null -ne $script:logoImg) {
+        Write-Output ("图标源         : " + $script:logoImg.Width + "x" + $script:logoImg.Height + "  " + $script:logoImg.PixelFormat)
+        $c = $script:logoImg.GetPixel(0, 0)
+        Write-Output ("左上角像素     : A=" + $c.A + " R=" + $c.R + " G=" + $c.G + " B=" + $c.B)
+    } else { Write-Output "图标源         : 缺失" }
+    Write-Output ("ICO 存在       : " + (Test-Path $IcoPath))
+    if (Test-Path $IcoPath) { Write-Output ("ICO 大小       : " + (Get-Item $IcoPath).Length + " 字节") }
+    exit 0
+}
+
+# ============================================================
+#  配色与字体
+# ============================================================
+$cText   = [System.Drawing.Color]::FromArgb(17, 24, 39)
+$cSub    = [System.Drawing.Color]::FromArgb(107, 114, 128)
+$cGreen  = [System.Drawing.Color]::FromArgb(22, 163, 74)
+$cRed    = [System.Drawing.Color]::FromArgb(220, 38, 38)
+$cAmber  = [System.Drawing.Color]::FromArgb(217, 119, 6)
+$cCard   = [System.Drawing.Color]::FromArgb(247, 248, 250)
+$cBorder = [System.Drawing.Color]::FromArgb(226, 229, 234)
+
+$fTitle = New-Font 'Microsoft YaHei UI' 15 ([System.Drawing.FontStyle]::Bold)
+$fState = New-Font 'Microsoft YaHei UI' 14 ([System.Drawing.FontStyle]::Bold)
+$fBold  = New-Font 'Microsoft YaHei UI' 9.5 ([System.Drawing.FontStyle]::Bold)
+$fBody  = New-Font 'Microsoft YaHei UI' 9 $null
+$fLink  = New-Font 'Microsoft YaHei UI' 9 ([System.Drawing.FontStyle]::Underline)
+$fSmall = New-Font 'Microsoft YaHei UI' 8.5 $null
+$fNote  = New-Font 'Microsoft YaHei UI' 8 $null
+
+$script:apiFail   = $false
+$script:Version   = Get-AgVersion
+
+# 版本检测的运行时状态
+$script:verState  = 'checking'   # checking | done | fail
+$script:verLatest = ''
+$script:verNote   = ''
+$script:verAsync  = $null
+$script:verReq    = $null
+$script:verStart  = Get-Date
+$script:updProc   = $null        # 离线更新子进程
+$script:verBusy   = $false       # 更新进行中：版本行右侧显示「更新中…」且不可点
+$script:verCanUpdate = $false    # 版本行右侧当前是否为可点的「更新版本」
+$script:tickCount = 0
+
+# 命令行：只做版本检测并退出（便于排障与外部调用）
+if ($CheckVersion) {
+    Write-Output ("当前版本 : " + $script:Version)
+    $lat = Get-LatestVersionSync 10000
+    if ($lat) {
+        Write-Output ("最新版本 : " + $lat)
+        $c = Compare-Version $lat $script:Version
+        $verdict = '已是最新'
+        if ($c -gt 0) { $verdict = '有新版本可用' }
+        elseif ($c -lt 0) { $verdict = '本机版本比线上更新（测试版？）' }
+        Write-Output ("判定     : " + $verdict)
+        $pkg = Find-UpdatePackage
+        if ($pkg) { Write-Output ("离线安装包: " + $pkg) } else { Write-Output '离线安装包: 未找到' }
+    } else {
+        $lg = Get-LogLatestVersion
+        Write-Output ("最新版本 : 在线检测失败" + $(if ($lg) { "（日志记录 $lg）" } else { '' }))
+    }
+    exit 0
+}
+
+# 命令行：只弹「选择安装包」对话框并打印结果（验证 / 单纯想取个路径时用）
+if ($PickZip) {
+    try { Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop }
+    catch {
+        Write-Output '无法加载 WinForms，打不开选择框'
+        exit 1
+    }
+    $z = Select-UpdatePackage
+    if ($z) { Write-Output ('已选择: ' + $z) } else { Write-Output '未选择（取消或关闭了对话框）' }
+    exit 0
+}
+if ($SelfTest) {
+    if ($MockLatest -ne '') {
+        # 仅用于渲染「有新版本」状态做视觉验证
+        $script:verState = 'done'
+        $script:verLatest = $MockLatest
+    } else {
+        $v0 = Get-LatestVersionSync 5000
+        if ($v0) { $script:verState = 'done'; $script:verLatest = $v0 }
+        else { $script:verState = 'fail' }
+    }
+}
+
+# ============================================================
+#  窗体
+# ============================================================
+$script:form = New-Object System.Windows.Forms.Form
+$script:form.Text            = 'AdGuard Home 控制台'
+$script:form.AutoScaleMode   = [System.Windows.Forms.AutoScaleMode]::None
+$script:form.ClientSize      = New-Object System.Drawing.Size((S 500), (S 596))
+$script:form.StartPosition   = 'CenterScreen'
+$script:form.FormBorderStyle = 'FixedSingle'
+$script:form.MaximizeBox     = $false
+$script:form.BackColor       = [System.Drawing.Color]::White
+$script:form.Font            = $fBody
+
+if (Test-Path $IcoPath) {
+    try { $script:form.Icon = New-Object System.Drawing.Icon($IcoPath) } catch { }
+}
+if ($null -eq $script:form.Icon -and (Test-Path $ExePath)) {
+    try { $script:form.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon($ExePath) } catch { }
+}
+
+function New-Label([string]$text, [double]$x, [double]$y, [double]$w, [double]$h, $font, $color, $parent) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text      = $text
+    $l.Location  = New-Object System.Drawing.Point((S $x), (S $y))
+    $l.Size      = New-Object System.Drawing.Size((S $w), (S $h))
+    $l.Font      = $font
+    $l.ForeColor = $color
+    $l.BackColor = [System.Drawing.Color]::Transparent
+    $l.AutoSize  = $false
+    $l.TextAlign = 'MiddleLeft'
+    $l.UseCompatibleTextRendering = $false
+    if ($null -ne $parent) { $parent.Controls.Add($l) } else { $script:form.Controls.Add($l) }
+    return $l
+}
+
+function New-Card([double]$x, [double]$y, [double]$w, [double]$h) {
+    $p = New-Object System.Windows.Forms.Panel
+    $p.Location  = New-Object System.Drawing.Point((S $x), (S $y))
+    $p.Size      = New-Object System.Drawing.Size((S $w), (S $h))
+    $p.BackColor = $cCard
+    $script:form.Controls.Add($p)
+    return $p
+}
+
+function New-Button([string]$text, [double]$x, [double]$y, [double]$w, [double]$h, $fore, $border, $parent) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text      = $text
+    $b.Location  = New-Object System.Drawing.Point((S $x), (S $y))
+    $b.Size      = New-Object System.Drawing.Size((S $w), (S $h))
+    $b.FlatStyle = 'Flat'
+    $b.Font      = $fBody
+    $b.Cursor    = [System.Windows.Forms.Cursors]::Hand
+    $b.BackColor = [System.Drawing.Color]::White
+    $b.ForeColor = $fore
+    $b.UseVisualStyleBackColor = $false
+    $b.FlatAppearance.BorderSize = 1
+    $b.FlatAppearance.BorderColor = $border
+    $b.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(243, 244, 246)
+    if ($null -ne $parent) { $parent.Controls.Add($b) } else { $script:form.Controls.Add($b) }
+    return $b
+}
+
+# ---- 顶部：品牌图标 + 标题 ----
+$logoSize = 44
+if ($null -ne $script:logoImg) {
+    $pic = New-Object System.Windows.Forms.PictureBox
+    $pic.Location  = New-Object System.Drawing.Point((S 24), (S 10))
+    $pic.Size      = New-Object System.Drawing.Size((S $logoSize), (S $logoSize))
+    $pic.SizeMode  = [System.Windows.Forms.PictureBoxSizeMode]::Zoom
+    $pic.BackColor = [System.Drawing.Color]::Transparent
+    $pic.Image     = Get-DownscaledBitmap $script:logoImg (S $logoSize)
+    $script:form.Controls.Add($pic)
+}
+
+$null = New-Label 'AdGuard Home' 78 6 320 32 $fTitle $cText $null
+$null = New-Label '本机 DNS 过滤 · 轻量控制台' 80 40 320 18 $fSmall $cSub $null
+
+# ---- 状态卡 ----
+$card1 = New-Card 24 74 452 104
+$script:dotColor = $cSub
+$script:dot = New-Object System.Windows.Forms.Panel
+$script:dot.Location  = New-Object System.Drawing.Point((S 22), (S 31))
+$script:dot.Size      = New-Object System.Drawing.Size((S 14), (S 14))
+$script:dot.BackColor = $cCard
+$script:dot.Add_Paint({
+    param($sender, $e)
+    $e.Graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $brush = New-Object System.Drawing.SolidBrush($script:dotColor)
+    $e.Graphics.FillEllipse($brush, 0, 0, $sender.Width - 1, $sender.Height - 1)
+    $brush.Dispose()
+})
+$card1.Controls.Add($script:dot)
+
+$script:lblState  = New-Label '读取中…' 46 22 340 34 $fState $cText $card1
+$script:lblDetail = New-Label '' 48 56 390 20 $fSmall $cSub $card1
+
+# ---- 信息卡 ----
+$card2 = New-Card 24 190 452 164
+$infoRows = @(
+    @{ K = 'Web 管理面板'; V = "http://127.0.0.1:$WebPort" },
+    @{ K = 'DNS 监听端口'; V = '53（TCP / UDP）' },
+    @{ K = '开机自启';     V = '自动' },
+    @{ K = '当前版本';     V = $script:Version },
+    @{ K = '最新版本';     V = '检测中…' }
+)
+$ry = 18
+foreach ($row in $infoRows) {
+    $null = New-Label $row.K 20 $ry 120 22 $fSmall $cSub $card2
+    if ($row.K -eq '最新版本') {
+        # 拆成两个标签：左边只放版本号，右边放状态——有新版本时它就变成可点的「更新版本」
+        $script:lblLatest = New-Label '—' 150 $ry 76 22 $fBody $cText $card2
+        $script:lblVerAct = New-Label $row.V 228 $ry 200 22 $fBody $cSub $card2
+    } else {
+        $lbl = New-Label $row.V 150 $ry 290 22 $fBody $cText $card2
+        if ($row.K -eq '当前版本') { $script:lblCurVer = $lbl }
+    }
+    $ry += 28
+}
+
+# ---- 保护卡 ----
+$card3 = New-Card 24 366 452 84
+$null = New-Label '广告过滤保护' 20 12 220 24 $fBold $cText $card3
+$script:lblProt    = New-Label '—' 20 42 250 22 $fBody $cSub $card3
+$script:btnProtect = New-Button '暂停保护' 312 22 120 38 $cText $cBorder $card3
+
+# ---- 操作按钮 ----
+$script:btnStart   = New-Button '启动服务' 24 466 140 42 $cGreen ([System.Drawing.Color]::FromArgb(134, 239, 172)) $null
+$script:btnStop    = New-Button '停止服务' 176 466 140 42 $cRed ([System.Drawing.Color]::FromArgb(252, 165, 165)) $null
+$script:btnRestart = New-Button '重启服务' 328 466 148 42 $cText $cBorder $null
+
+$script:btnOpen    = New-Button '打开面板' 24 516 140 36 $cText $cBorder $null
+$script:btnLog     = New-Button '查看日志' 176 516 140 36 $cText $cBorder $null
+$script:btnCheck   = New-Button '检查更新' 328 516 148 36 $cText $cBorder $null
+
+$null = New-Label '提示：本机 DNS 指向 127.0.0.1，停止服务会导致无法解析域名（上不了网）。' 24 560 452 18 $fNote $cSub $null
+
+# ============================================================
+#  交互逻辑
+# ============================================================
+function Refresh-UI {
+    $state = Get-SvcState
+    $proc  = $null
+    try { $proc = Get-Process -Name 'AdGuardHome' -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { }
+
+    if ($state -eq 'Running') {
+        $script:dotColor           = $cGreen
+        $script:lblState.ForeColor = $cGreen
+        $script:lblState.Text      = '服务运行中'
+        if ($proc) {
+            $mb = [Math]::Round($proc.WorkingSet64 / 1MB, 1)
+            $line = "PID $($proc.Id) · 内存 $mb MB"
+            try { $line += ' · 已运行 ' + (Format-Uptime $proc.StartTime) } catch { }
+            $script:lblDetail.Text = $line
+        } else {
+            $script:lblDetail.Text = '进程信息读取中…'
+        }
+    }
+    elseif ($state -eq 'Stopped') {
+        $script:dotColor           = $cRed
+        $script:lblState.ForeColor = $cRed
+        $script:lblState.Text      = '服务已停止'
+        $script:lblDetail.Text     = 'DNS 过滤当前未生效，域名解析可能失败'
+    }
+    elseif ($state -eq 'Missing') {
+        $script:dotColor           = $cRed
+        $script:lblState.ForeColor = $cRed
+        $script:lblState.Text      = '未找到服务'
+        $script:lblDetail.Text     = "未安装名为 $ServiceName 的 Windows 服务"
+    }
+    else {
+        $script:dotColor           = $cAmber
+        $script:lblState.ForeColor = $cAmber
+        $script:lblState.Text      = '正在' + $state
+        $script:lblDetail.Text     = '请稍候…'
+    }
+
+    $script:dot.Invalidate()
+    $script:btnStart.Enabled   = ($state -ne 'Running' -and $state -ne 'Missing')
+    $script:btnStop.Enabled    = ($state -eq 'Running')
+    $script:btnRestart.Enabled = ($state -ne 'Missing')
+
+    if ($state -eq 'Running') {
+        $p = Get-ProtectionState
+        if ($p -eq $true) {
+            $script:lblProt.Text       = '已开启 · 广告与跟踪域名正在被拦截'
+            $script:lblProt.ForeColor  = $cGreen
+            $script:btnProtect.Text    = '暂停保护'
+            $script:btnProtect.Enabled = $true
+        }
+        elseif ($p -eq $false) {
+            $script:lblProt.Text       = '已暂停 · 当前不做任何拦截'
+            $script:lblProt.ForeColor  = $cAmber
+            $script:btnProtect.Text    = '恢复保护'
+            $script:btnProtect.Enabled = $true
+        }
+        else {
+            $script:lblProt.Text       = '状态未知 · 需要一次面板密码验证'
+            $script:lblProt.ForeColor  = $cSub
+            $script:btnProtect.Text    = '暂停保护'
+            $script:btnProtect.Enabled = $true
+        }
+    }
+    else {
+        $script:lblProt.Text       = '服务未运行，过滤已随之中断'
+        $script:lblProt.ForeColor  = $cSub
+        $script:btnProtect.Text    = '暂停保护'
+        $script:btnProtect.Enabled = $false
+    }
+}
+
+function Do-UIAction([string]$act) {
+    $script:timer.Stop()
+    $script:form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+    try {
+        if (-not (Test-Admin)) {
+            try {
+                $null = Invoke-ElevatedAction $act
+            } catch {
+                [System.Windows.Forms.MessageBox]::Show("控制系统服务需要管理员权限，本次操作已取消。`n`n$($_.Exception.Message)", '权限不足', 'OK', 'Warning') | Out-Null
+                return
+            }
+        } else {
+            try {
+                $null = Invoke-ServiceAction $act
+            } catch {
+                [System.Windows.Forms.MessageBox]::Show("操作失败：$($_.Exception.Message)", '出错了', 'OK', 'Error') | Out-Null
+                return
+            }
+        }
+
+        $want = 'Running'
+        if ($act -eq 'stop') { $want = 'Stopped' }
+        $ok = Wait-State $want 25
+        Refresh-UI
+        if (-not $ok) {
+            [System.Windows.Forms.MessageBox]::Show("服务没有进入预期状态，当前状态：$((Get-SvcState))`n`n可以点「查看日志」看看具体原因。", '未成功', 'OK', 'Warning') | Out-Null
+        }
+    } finally {
+        $script:form.Cursor = [System.Windows.Forms.Cursors]::Default
+        $script:timer.Start()
+    }
+}
+
+function Show-PasswordDialog {
+    $d = New-Object System.Windows.Forms.Form
+    $d.Text            = '验证面板密码'
+    $d.AutoScaleMode   = [System.Windows.Forms.AutoScaleMode]::None
+    $d.ClientSize      = New-Object System.Drawing.Size((S 360), (S 186))
+    $d.StartPosition   = 'CenterParent'
+    $d.FormBorderStyle = 'FixedDialog'
+    $d.MaximizeBox     = $false
+    $d.MinimizeBox     = $false
+    $d.BackColor       = [System.Drawing.Color]::White
+    $d.Font            = $fBody
+    try { $d.Icon = $script:form.Icon } catch { }
+
+    $null = New-Label '首次使用「暂停保护」需要验证一次面板密码，' 20 16 320 20 $fSmall $cSub $d
+    $null = New-Label '密码会加密保存在本机，之后不再询问。' 20 36 320 20 $fSmall $cSub $d
+    $null = New-Label '密码' 20 70 40 24 $fBody $cText $d
+
+    $tb = New-Object System.Windows.Forms.TextBox
+    $tb.Location  = New-Object System.Drawing.Point((S 64), (S 68))
+    $tb.Size      = New-Object System.Drawing.Size((S 276), (S 26))
+    $tb.Font      = $fBody
+    $tb.UseSystemPasswordChar = $true
+    $tb.BorderStyle = 'FixedSingle'
+    $d.Controls.Add($tb)
+
+    $ok = New-Button '确定' 200 118 66 32 $cText $cBorder $d
+    $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $cancel = New-Button '取消' 274 118 66 32 $cText $cBorder $d
+    $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $d.AcceptButton = $ok
+    $d.CancelButton = $cancel
+
+    $r = $d.ShowDialog()
+    $val = $tb.Text
+    $d.Dispose()
+    if ($r -eq [System.Windows.Forms.DialogResult]::OK -and $val.Trim().Length -gt 0) { return $val }
+    return $null
+}
+
+function Toggle-Protection {
+    $cur = Get-ProtectionState
+    $target = $true
+    if ($cur -eq $true) { $target = $false }
+
+    $cred = Get-SavedCred
+    if (-not $cred) {
+        $pwd = Show-PasswordDialog
+        if (-not $pwd) { return }
+        $secure = ConvertTo-SecureString $pwd -AsPlainText -Force
+        $cred = New-Object System.Management.Automation.PSCredential('admin', $secure)
+    }
+
+    $script:apiFail = $false
+    try {
+        $null = Invoke-Api 'POST' '/control/protection' @{ enabled = $target } $cred
+        $cred | Export-Clixml -Path $CredFile -Force
+        $script:lblProt.Text = '正在切换…'
+        Start-Sleep -Milliseconds 400
+    } catch {
+        $msg = "$($_.Exception.Message)"
+        if ($msg -match '401|403') {
+            Remove-Item $CredFile -Force -ErrorAction SilentlyContinue
+            [System.Windows.Forms.MessageBox]::Show('面板密码不正确（可能被改过），请重新点击按钮再输入一次。', '验证失败', 'OK', 'Warning') | Out-Null
+        } else {
+            [System.Windows.Forms.MessageBox]::Show("切换失败：$msg`n`n如果服务刚启动，稍等几秒再试。", '出错了', 'OK', 'Error') | Out-Null
+        }
+    }
+    Refresh-UI
+}
+
+# ---- 版本状态渲染 ----
+# 右侧那个标签承担两种身份：普通状态文字（灰/绿，不可点）或「更新版本」链接（琥珀色带下划线，可点）
+function Set-VerAction([string]$text, $color, [bool]$clickable) {
+    if ($null -eq $script:lblVerAct) { return }
+    $script:verCanUpdate        = $clickable
+    $script:lblVerAct.Text      = $text
+    $script:lblVerAct.ForeColor = $color
+    $script:lblVerAct.Font      = $(if ($clickable) { $fLink } else { $fBody })
+    $script:lblVerAct.Cursor    = $(if ($clickable) { [System.Windows.Forms.Cursors]::Hand } else { [System.Windows.Forms.Cursors]::Default })
+}
+
+function Update-VersionUI {
+    if ($null -eq $script:lblLatest -or $null -eq $script:lblVerAct) { return }
+
+    if ($script:verBusy) {
+        Set-VerAction '更新中…' $cSub $false
+        return
+    }
+
+    if ($script:verState -eq 'checking') {
+        $script:lblLatest.Text      = '—'
+        $script:lblLatest.ForeColor = $cSub
+        Set-VerAction '检测中…' $cSub $false
+        return
+    }
+    if ($script:verState -eq 'fail') {
+        $script:lblLatest.Text      = '—'
+        $script:lblLatest.ForeColor = $cSub
+        Set-VerAction '检测失败，点「检查更新」重试' $cSub $false
+        return
+    }
+
+    $cmp = Compare-Version $script:verLatest $script:Version
+    if ($cmp -gt 0) {
+        $script:lblLatest.Text      = "$($script:verLatest)"
+        $script:lblLatest.ForeColor = $cAmber
+        Set-VerAction '更新版本' $cAmber $true
+    } elseif ($cmp -lt 0) {
+        $script:lblLatest.Text      = "$($script:verLatest)"
+        $script:lblLatest.ForeColor = $cSub
+        Set-VerAction '本机更高' $cSub $false
+    } else {
+        $script:lblLatest.Text      = "$($script:verLatest)"
+        $script:lblLatest.ForeColor = $cText
+        Set-VerAction '已是最新' $cGreen $false
+    }
+}
+
+# ---- 尝试更新 ----
+# 优先用本地安装包（离线）：面板内置的在线更新要下载 11 MB，
+# 本机这条连接会被中途掐断，几乎必然失败，所以只作为兜底。
+function Invoke-UpdateAttempt {
+    # 已经确认是最新版就别折腾了
+    if ($script:verState -eq 'done' -and $script:verLatest) {
+        if ((Compare-Version $script:verLatest $script:Version) -le 0) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "当前已经是 $($script:Version)，是最新版本，无需更新。",
+                '无需更新', 'OK', 'Information') | Out-Null
+            return
+        }
+    }
+
+    # 让用户自己挑安装包（不再自动取默认路径）
+    $zip = Select-UpdatePackage
+    if (-not $zip) { return }        # 取消选择，什么都不做
+
+    if (-not (Test-Path -LiteralPath $zip)) {
+        [System.Windows.Forms.MessageBox]::Show("文件不存在：`n$zip", '找不到文件', 'OK', 'Error') | Out-Null
+        return
+    }
+
+    $bad = Test-UpdatePackage $zip
+    if ($bad -ne '') {
+        [System.Windows.Forms.MessageBox]::Show("$bad`n`n$zip", '不是有效的安装包', 'OK', 'Warning') | Out-Null
+        return
+    }
+
+    Save-LastZipDir (Split-Path -Parent $zip)
+
+    if (-not (Test-Path -LiteralPath $UpdaterPath)) {
+        [System.Windows.Forms.MessageBox]::Show("找不到更新脚本：`n$UpdaterPath`n`n无法继续。", '缺少组件', 'OK', 'Error') | Out-Null
+        return
+    }
+
+    $sizeMb = [Math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 1)
+    $msg = "已选择安装包：`n$zip`n（$sizeMb MB）`n`n将用它做离线升级。升级时服务会停止约 3-10 秒，DNS 短暂中断。`n`n继续吗？"
+    $r = [System.Windows.Forms.MessageBox]::Show($msg, '离线更新', 'YesNo', 'Question', 'Button1')
+    if ($r -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+
+    $argl = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Zip "{1}"' -f $UpdaterPath, $zip
+    try {
+        $script:updProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $argl -Verb RunAs -PassThru -ErrorAction Stop
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show("无法启动更新进程：`n$($_.Exception.Message)`n`n可以手动双击桌面上的「更新 AdGuard Home.bat」。", '启动失败', 'OK', 'Error') | Out-Null
+        return
+    }
+    $script:verBusy = $true
+    $null = Update-VersionUI
+    $script:timer.Start()
+}
+
+# ---- 事件 ----
+$script:btnStart.Add_Click({ Do-UIAction 'start' })
+
+$script:btnStop.Add_Click({
+    $r = [System.Windows.Forms.MessageBox]::Show(
+        "停止后本机 DNS（127.0.0.1）将无人应答，网页可能全部打不开。`n`n如果只是想临时关掉广告拦截，请改用「暂停保护」——网络不受影响。`n`n确定要停止服务吗？",
+        '确认停止服务', 'YesNo', 'Warning', 'Button2')
+    if ($r -eq [System.Windows.Forms.DialogResult]::Yes) { Do-UIAction 'stop' }
+})
+
+$script:btnRestart.Add_Click({ Do-UIAction 'restart' })
+
+$script:btnOpen.Add_Click({
+    if ((Get-SvcState) -eq 'Running') { Start-Process $WebUrl }
+    else { [System.Windows.Forms.MessageBox]::Show('服务没在运行，面板打不开。先点「启动服务」。', '提示', 'OK', 'Information') | Out-Null }
+})
+
+$script:btnLog.Add_Click({
+    if (Test-Path $LogFile) { Start-Process 'notepad.exe' -ArgumentList "`"$LogFile`"" }
+    else { [System.Windows.Forms.MessageBox]::Show("没找到日志文件：$LogFile", '提示', 'OK', 'Information') | Out-Null }
+})
+
+$script:btnCheck.Add_Click({
+    Start-VersionCheck
+})
+
+# 版本行右侧的标签：只有显示「更新版本」时才响应点击
+$script:lblVerAct.Add_MouseEnter({
+    if ($script:verCanUpdate) { $script:lblVerAct.ForeColor = [System.Drawing.Color]::FromArgb(180, 83, 9) }
+})
+$script:lblVerAct.Add_MouseLeave({
+    if ($script:verCanUpdate) { $script:lblVerAct.ForeColor = $cAmber }
+})
+$script:lblVerAct.Add_Click({
+    if ($script:verBusy -or -not $script:verCanUpdate) { return }
+    Invoke-UpdateAttempt
+})
+
+$script:btnProtect.Add_Click({ Toggle-Protection })
+
+$script:timer = New-Object System.Windows.Forms.Timer
+$script:timer.Interval = 4000
+
+# 检测专用的快轮询：拿到结果就自停
+$script:verTimer = New-Object System.Windows.Forms.Timer
+$script:verTimer.Interval = 300
+$script:verTimer.Add_Tick({
+    Complete-VersionCheck
+    if ($script:verState -ne 'checking') { $script:verTimer.Stop() }
+})
+
+$script:timer.Add_Tick({
+    Trace-Line ('tick, verState=' + $script:verState)
+    Complete-VersionCheck
+
+    # 离线更新子进程结束（用户关掉那个窗口）后，刷新版本并重新检测
+    if ($null -ne $script:updProc) {
+        $exited = $false
+        try { $exited = $script:updProc.HasExited } catch { $exited = $true }
+        if ($exited) {
+            $script:updProc = $null
+            $script:verBusy = $false
+            $script:Version = Get-AgVersion
+            if ($null -ne $script:lblCurVer) { $script:lblCurVer.Text = $script:Version }
+            Start-VersionCheck
+        }
+    }
+
+    # 每 20 秒对一次日志里的版本号，防止更新后短时间内读到旧值
+    $script:tickCount++
+    if (($script:tickCount % 5) -eq 0) {
+        $v = Get-AgVersion
+        if ($v -ne '—' -and $v -ne $script:Version) {
+            $script:Version = $v
+            if ($null -ne $script:lblCurVer) { $script:lblCurVer.Text = $v }
+            $null = Update-VersionUI
+        }
+    }
+
+    Refresh-UI
+
+    # 更新进行中，锁住服务按钮，避免和更新脚本抢服务
+    if ($null -ne $script:updProc) {
+        $script:btnStart.Enabled   = $false
+        $script:btnStop.Enabled    = $false
+        $script:btnRestart.Enabled = $false
+    }
+})
+
+$script:form.Add_Shown({
+    Refresh-UI
+    $null = Update-VersionUI
+    if (-not $SelfTest) { Start-VersionCheck }   # 每次打开面板自动检测一次
+    $script:timer.Start()
+})
+
+# ---- 自检：渲染后截图退出 ----
+if ($SelfTest) {
+    $script:form.Show()
+    [System.Windows.Forms.Application]::DoEvents()
+    Refresh-UI
+    Start-Sleep -Milliseconds 600
+    [System.Windows.Forms.Application]::DoEvents()
+    # 把版本行右侧控件的真实状态打印出来，便于验证「可点/不可点」的判定
+    Write-Output ('verCanUpdate          : ' + $script:verCanUpdate)
+    Write-Output ('lblLatest.Text        : ' + $script:lblLatest.Text)
+    Write-Output ('lblVerAct.Text        : ' + $script:lblVerAct.Text)
+    Write-Output ('lblVerAct.Underline   : ' + $script:lblVerAct.Font.Underline)
+    Write-Output ('lblVerAct.Cursor      : ' + $script:lblVerAct.Cursor.ToString())
+    # 不可点时用反射触发一次 Click，确认拦得住（若没拦住会弹框并卡住，立刻就能发现）
+    if (-not $script:verCanUpdate) {
+        try {
+            $mi = $script:lblVerAct.GetType().GetMethod('OnClick', [System.Reflection.BindingFlags]'NonPublic,Instance')
+            $mi.Invoke($script:lblVerAct, @([System.EventArgs]::Empty)) | Out-Null
+            Write-Output 'guarded click         : 已忽略，未进入更新流程'
+        } catch {
+            Write-Output ('guarded click         : 异常 ' + $_.Exception.Message)
+        }
+    }
+    if ($Shot -ne '') {
+        $w = $script:form.Width
+        $h = $script:form.Height
+        $bmp = New-Object System.Drawing.Bitmap($w, $h)
+        $script:form.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle(0, 0, $w, $h)))
+        $bmp.Save($Shot, [System.Drawing.Imaging.ImageFormat]::Png)
+        $bmp.Dispose()
+        Write-Output ("截图尺寸: " + $w + "x" + $h)
+    }
+    $script:form.Close()
+    exit 0
+}
+
+[void]$script:form.ShowDialog()

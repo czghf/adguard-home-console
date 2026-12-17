@@ -1,0 +1,18 @@
+# 运行时凭据与状态（绝不提交）
+cred.dat
+lastzip.txt
+*.trace.log
+
+# 构建输出
+dist/
+build/icon_check.png
+
+# 本机更新备份（如果有）
+backup/
+
+# 编辑器 / 系统杂项
+.vs/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
