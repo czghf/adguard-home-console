@@ -41,6 +41,13 @@ powershell -ExecutionPolicy Bypass -File .\build\build.ps1
 
 构建产物输出到 `dist\AdGuardHomeConsole.exe`（图标与 Logo 已作为资源嵌入），同目录还会复制 `Update-AdGuardHome.ps1` 和 `Update-AdGuardHome.bat` 供离线更新使用。
 
+### GitHub Actions 自动构建与发布
+
+仓库内置 `.github/workflows/build-release.yml`：
+
+- 推送到 `main`、提交 PR 或手动触发 `workflow_dispatch`：在 `windows-latest` 上编译 exe，并上传构建产物（Actions Artifacts）。
+- 推送 `v*` 标签（例如 `git tag v2.0.0 && git push origin v2.0.0`）：自动编译并创建对应的 GitHub Release，附件包含单文件 `AdGuardHomeConsole.exe` 与打包了离线更新脚本的 `AdGuardHomeConsole-<tag>-win.zip`。
+
 ## 命令行用法
 
 ```text

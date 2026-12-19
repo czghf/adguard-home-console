@@ -1,0 +1,83 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows exe
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build with .NET Framework compiler
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\build\build.ps1
+
+      - name: Verify output
+        shell: powershell
+        run: |
+          $exe = 'dist\AdGuardHomeConsole.exe'
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          $f = Get-Item $exe
+          if ($f.Length -lt 100KB) { throw "exe too small: $($f.Length)" }
+          $v = $f.VersionInfo
+          Write-Host "exe: $($f.Length) bytes, version $($v.FileVersion), product $($v.ProductName)"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AdGuardHomeConsole-win
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: AdGuardHomeConsole-win
+          path: dist
+
+      - name: Package release files
+        shell: powershell
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $zipName = "AdGuardHomeConsole-$tag-win.zip"
+          Compress-Archive -Path 'dist\*' -DestinationPath $zipName -Force
+          $files = @('dist\AdGuardHomeConsole.exe', $zipName)
+          foreach ($f in $files) {
+            if (-not (Test-Path $f)) { throw "missing release file: $f" }
+            $item = Get-Item $f
+            Write-Host "$($item.Name): $($item.Length) bytes"
+          }
+          $exe = Get-Item 'dist\AdGuardHomeConsole.exe'
+          Write-Host ("version: " + $exe.VersionInfo.FileVersion)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: AdGuard Home 控制台 ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/AdGuardHomeConsole.exe
+            AdGuardHomeConsole-${{ github.ref_name }}-win.zip
