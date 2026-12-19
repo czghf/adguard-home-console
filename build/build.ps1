@@ -7,56 +7,67 @@ if (-not (Test-Path $dist)) { New-Item -ItemType Directory -Path $dist -Force | 
 
 $exe   = Join-Path $dist 'AdGuardHomeConsole.exe'
 $ico   = Join-Path $root 'icons\app.ico'
-$csExe = Join-Path $build 'Launcher.cs'
-$csIco = Join-Path $build 'IconPatch.cs'
+$logo  = Join-Path $root 'icons\logo.png'
+$manifest = Join-Path $build 'app.manifest'
 
-# csc 按当前代码页解析源文件，中文必须转成 UTF-8 with BOM，否则字符串会乱码
-foreach ($f in @($csExe, $csIco)) {
-    $raw = Get-Content -Raw -Encoding UTF8 $f
-    [IO.File]::WriteAllText($f, $raw, (New-Object Text.UTF8Encoding($true)))
+if (-not (Test-Path $ico)) { throw '找不到 icons\app.ico' }
+if (-not (Test-Path $logo)) { throw '找不到 icons\logo.png' }
+
+# 找系统自带的 .NET Framework 4.x 编译器（Windows 10/11 均内置，无需安装 SDK）
+$compiler = ''
+$cands = @(
+    (Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+    (Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
+)
+foreach ($c in $cands) { if (Test-Path -LiteralPath $c) { $compiler = $c; break } }
+if (-not $compiler) { throw '未找到 .NET Framework 4.x 编译器' }
+
+# 源文件为 UTF-8 with BOM，避免编译器按当前代码页解析中文导致乱码
+$srcFiles = @(Get-ChildItem -LiteralPath (Join-Path $root 'src') -Filter '*.cs' | Sort-Object Name)
+if ($srcFiles.Count -eq 0) { throw 'src 目录下没有 C# 源文件' }
+foreach ($f in $srcFiles) {
+    $raw = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8)
+    [IO.File]::WriteAllText($f.FullName, $raw, (New-Object Text.UTF8Encoding($true)))
 }
 
-if (Test-Path $exe) { Remove-Item $exe -Force }
+if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force }
 
-Write-Output '--- 编译（WindowsApplication = GUI 子系统）---'
-Add-Type -Path $csExe `
-         -OutputAssembly $exe `
-         -OutputType WindowsApplication `
-         -ReferencedAssemblies 'System.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll'
+$refs = @(
+    'System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
+    'System.ServiceProcess.dll', 'System.Security.dll',
+    'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll'
+)
 
-if (-not (Test-Path $exe)) { throw '编译未产出 exe' }
+$cscArgs = New-Object System.Collections.ArrayList
+[void]$cscArgs.Add('/nologo')
+[void]$cscArgs.Add('/target:winexe')
+[void]$cscArgs.Add('/platform:anycpu')
+[void]$cscArgs.Add('/optimize+')
+[void]$cscArgs.Add('/debug-')
+[void]$cscArgs.Add('/out:' + $exe)
+foreach ($r in $refs) { [void]$cscArgs.Add('/r:' + $r) }
+[void]$cscArgs.Add('/win32icon:' + $ico)
+[void]$cscArgs.Add('/win32manifest:' + $manifest)
+[void]$cscArgs.Add('/resource:' + $logo + ',AdGuardHomeConsole.logo.png')
+[void]$cscArgs.Add('/resource:' + $ico + ',AdGuardHomeConsole.app.ico')
+foreach ($f in $srcFiles) { [void]$cscArgs.Add($f.FullName) }
+
+Write-Output '--- 编译原生 C# WinForms 程序 ---'
+& $compiler @cscArgs
+if ($LASTEXITCODE -ne 0) { throw ('编译失败，退出码 ' + $LASTEXITCODE) }
+if (-not (Test-Path -LiteralPath $exe)) { throw '编译未产出 exe' }
 Write-Output ("exe 大小: " + (Get-Item $exe).Length + " 字节")
 
 Write-Output '--- PE 子系统检查（2=GUI, 3=Console）---'
 $b = [IO.File]::ReadAllBytes($exe)
 $eLfanew = [BitConverter]::ToInt32($b, 0x3C)
 $subsystem = [BitConverter]::ToUInt16($b, $eLfanew + 24 + 68)
-Write-Output ("Subsystem = $subsystem")
+Write-Output ("Subsystem = " + $subsystem)
 
-Write-Output '--- 写入图标资源 ---'
-if (-not (Test-Path $ico)) { throw '找不到 icons\app.ico' }
-Add-Type -Path $csIco
-Write-Output ([IconPatch]::Apply($exe, $ico))
-
-# 把运行所需文件复制到 dist，形成可直接运行的绿色目录
-foreach ($f in @('AdGuardHomeConsole.ps1', 'Update-AdGuardHome.ps1', 'Update-AdGuardHome.bat')) {
+# 离线更新脚本仍用 PowerShell；随绿色目录一起分发
+foreach ($f in @('Update-AdGuardHome.ps1', 'Update-AdGuardHome.bat')) {
     Copy-Item -LiteralPath (Join-Path $root $f) -Destination (Join-Path $dist $f) -Force
 }
-$distIcons = Join-Path $dist 'icons'
-if (-not (Test-Path $distIcons)) { New-Item -ItemType Directory -Path $distIcons -Force | Out-Null }
-foreach ($f in @('logo.png', 'app.ico')) {
-    Copy-Item -LiteralPath (Join-Path $root "icons\$f") -Destination (Join-Path $distIcons $f) -Force
-}
-
-Write-Output '--- 图标回读校验 ---'
-Add-Type -AssemblyName System.Drawing
-$ic = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
-Write-Output ("回读尺寸: " + $ic.Width + "x" + $ic.Height)
-$bmp = $ic.ToBitmap()
-$out = Join-Path $build 'icon_check.png'
-$bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
-Write-Output ("预览已保存: $out  " + (Get-Item $out).Length + " 字节")
-$bmp.Dispose(); $ic.Dispose()
 
 Write-Output '--- 版本信息 ---'
 $v = (Get-Item $exe).VersionInfo

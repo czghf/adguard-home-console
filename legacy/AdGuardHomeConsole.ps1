@@ -38,6 +38,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+try { Add-Type -AssemblyName System.ServiceProcess -ErrorAction Stop } catch { }
 
 $ServiceName = 'AdGuardHome'
 $WebPort     = 3000
@@ -50,6 +51,34 @@ $InstallDirFile = Join-Path $AppDir 'installdir.txt'   # 用户选定的 AdGuard
 $IconDir     = Join-Path $ScriptDir 'icons'
 $LogoPng     = Join-Path $IconDir 'logo.png'
 $IcoPath     = Join-Path $IconDir 'app.ico'
+
+# ---- 运行时状态 / 缓存 ----
+$script:credCache        = $null    # 已解密的 PSCredential（避免每轮 Import-Clixml）
+$script:credCacheLoaded  = $false
+$script:toggling         = $false
+$script:uiModal          = $false
+$script:updProc          = $null    # 离线更新子进程
+$script:updRun           = $null    # 内置更新后台任务（runspace）
+$script:lastSvcState     = ''
+$script:procStartPid     = 0
+$script:procStartTime    = $null
+$script:protKnown        = $null    # $true / $false / $null(未知)
+$script:protChecking     = $false
+$script:protNeedAuth     = $false
+$script:protErr          = ''
+$script:protAsync        = $null
+$script:protReq          = $null
+$script:protStart        = Get-Date
+$script:protLastStart    = [DateTime]::MinValue
+$script:tlsCbInstalled   = $false
+$script:origCertCb       = $null
+$script:WebHostForCert   = ''
+$script:verLogPath       = ''
+$script:verLogKey        = ''
+$script:verLogVal        = ''
+$script:WebDisplay       = $WebUrl
+$script:DnsPortText      = '53（TCP / UDP）'
+$script:StartModeText    = ''
 
 # ---------- 安装位置：由用户选择并记住，不写死路径 ----------
 $script:InstallDirFromArg = [bool]$InstallDir
@@ -119,6 +148,122 @@ $InstallDir = Resolve-InstallDir $InstallDir
 $LogFile    = if ($InstallDir) { Join-Path $InstallDir 'AdGuardHome.log' } else { '' }
 $ExePath    = if ($InstallDir) { Join-Path $InstallDir 'AdGuardHome.exe' } else { '' }
 
+# ---------- 真实配置读取（端口 / 监听地址 / 服务启动类型） ----------
+# 解析 AdGuardHome.yaml 中 http.address、http.tls.enabled、dns.port（只按行解析，不依赖 YAML 模块）
+function Get-AdgConfigInfo([string]$dir) {
+    $res = [pscustomobject]@{
+        HttpHost = '127.0.0.1'; HttpPort = 3000; Tls = $false
+        DnsPort  = 53; HasConfig = $false
+    }
+    try {
+        if (-not $dir) { return $res }
+        $cfg = Join-Path $dir 'AdGuardHome.yaml'
+        if (-not (Test-Path -LiteralPath $cfg)) { return $res }
+        $res.HasConfig = $true
+        $lines = [System.IO.File]::ReadAllLines($cfg)
+        $section = ''; $sub = ''
+        foreach ($raw in $lines) {
+            if ($null -eq $raw) { continue }
+            $line = $raw.TrimEnd()
+            $t = $line.Trim()
+            if ($t -eq '' -or $t.StartsWith('#')) { continue }
+            $indent = $line.Length - $line.TrimStart().Length
+            if ($indent -eq 0) {
+                if ($t -match '^([A-Za-z0-9_]+):') { $section = $Matches[1] } else { $section = '' }
+                $sub = ''
+                continue
+            }
+            if ($section -eq 'http') {
+                if ($indent -eq 2) {
+                    if ($t -match '^([A-Za-z0-9_]+):\s*(.*)$') {
+                        $k = $Matches[1]; $v = $Matches[2].Trim()
+                        $sub = $k
+                        if ($k -eq 'address' -and $v) {
+                            $v = $v.Trim('"').Trim("'")
+                            $h = ''; $p = 0
+                            if ($v -match '^\[([^\]]+)\]:(\d+)$') { $h = $Matches[1]; $p = [int]$Matches[2] }
+                            elseif ($v -match '^([^:]*):(\d+)$') { $h = $Matches[1]; $p = [int]$Matches[2] }
+                            elseif ($v -match '^\d+$') { $p = [int]$v }
+                            if ($p -gt 0) { $res.HttpPort = $p; if ($h) { $res.HttpHost = $h } }
+                        }
+                    }
+                } elseif ($indent -ge 4) {
+                    if ($sub -eq 'tls' -and $t -match '^enabled:\s*(true|false)') {
+                        if ($Matches[1] -eq 'true') { $res.Tls = $true }
+                    }
+                }
+            } elseif ($section -eq 'dns') {
+                if ($indent -eq 2) {
+                    if ($t -match '^port:\s*(\d+)') { $res.DnsPort = [int]$Matches[1]; $sub = 'port' }
+                    elseif ($t -match '^([A-Za-z0-9_]+):') { $sub = $Matches[1] }
+                }
+            }
+        }
+    } catch { }
+    return $res
+}
+
+function Get-ServiceStartModeText {
+    try {
+        $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+        if (-not (Test-Path -LiteralPath $key)) { return '—' }
+        $props = Get-ItemProperty -LiteralPath $key -ErrorAction Stop
+        $start = [int]$props.Start
+        switch ($start) {
+            2 { if ([int]$props.DelayedAutostart -eq 1) { return '自动（延迟启动）' } else { return '自动' } }
+            3 { return '手动' }
+            4 { return '禁用' }
+            0 { return '引导启动' }
+            1 { return '系统启动' }
+            default { return ('未知(' + $start + ')') }
+        }
+    } catch { return '—' }
+}
+
+# 本地面板若启用 HTTPS 且是自签证书：仅对本机/配置主机放行证书错误，外网仍走正常校验
+function Enable-LocalTlsBypass([string]$webHost) {
+    $script:WebHostForCert = $webHost
+    if ($script:tlsCbInstalled) { return }
+    try {
+        $script:origCertCb = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
+        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
+            param($sender, $cert, $chain, $errors)
+            try {
+                if ($errors -eq [System.Net.Security.SslPolicyErrors]::None) { return $true }
+                $u = $sender.RequestUri
+                $h = if ($u) { [string]$u.Host } else { '' }
+                if ($h -eq '127.0.0.1' -or $h -eq 'localhost' -or $h -eq '::1' -or $h -eq $script:WebHostForCert) { return $true }
+                $orig = $script:origCertCb
+                if ($null -ne $orig) { return [bool]$orig.Invoke($sender, $cert, $chain, $errors) }
+                return $false
+            } catch { return $false }
+        }
+        $script:tlsCbInstalled = $true
+    } catch { }
+}
+
+# 根据安装目录的 AdGuardHome.yaml 刷新真实端口 / 地址 / 自启显示（标签未创建时只更新状态变量）
+function Update-AdgConfigInfo {
+    param([string]$Dir = '')
+    if (-not $Dir) { $Dir = [string]$script:InstallDir }
+    $cfg = Get-AdgConfigInfo $Dir
+    $h = [string]$cfg.HttpHost
+    if (-not $h -or $h -eq '0.0.0.0' -or $h -eq '::' -or $h -eq '*') { $h = '127.0.0.1' }
+    if ($h -eq 'localhost') { $h = '127.0.0.1' }
+    $hostForUrl = $h
+    if ($h.Contains(':')) { $hostForUrl = '[' + $h + ']' }
+    $scheme = if ($cfg.Tls) { 'https' } else { 'http' }
+    $script:WebUrl = '{0}://{1}:{2}' -f $scheme, $hostForUrl, $cfg.HttpPort
+    $script:WebDisplay = $script:WebUrl
+    $script:DnsPortText = '{0}（TCP / UDP）' -f $cfg.DnsPort
+    $script:StartModeText = Get-ServiceStartModeText
+    if ($cfg.Tls) { Enable-LocalTlsBypass $h }
+    if ($null -ne $script:lblWeb) { $script:lblWeb.Text = $script:WebDisplay }
+    if ($null -ne $script:lblDns) { $script:lblDns.Text = $script:DnsPortText }
+    if ($null -ne $script:lblStartMode) { $script:lblStartMode.Text = $script:StartModeText }
+}
+Update-AdgConfigInfo $InstallDir
+
 # 版本检测：与 AdGuard Home 官方 release 渠道同一个清单文件
 $VersionUrl  = 'https://static.adtidy.org/adguardhome/release/version.json'
 $UpdaterPath = Join-Path $ScriptDir 'Update-AdGuardHome.ps1'
@@ -167,9 +312,18 @@ function Test-Admin {
 }
 
 function Get-SvcState {
-    $s = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    if ($null -eq $s) { return 'Missing' }
-    return $s.Status.ToString()
+    # 直接使用 ServiceController，避免每轮走 Get-Service 的管道开销
+    $sc = $null
+    try {
+        $sc = New-Object System.ServiceProcess.ServiceController($ServiceName)
+        return $sc.Status.ToString()
+    } catch [System.InvalidOperationException] {
+        return 'Missing'
+    } catch {
+        return 'Missing'
+    } finally {
+        if ($null -ne $sc) { try { $sc.Dispose() } catch { } }
+    }
 }
 
 function Wait-State([string]$want, [int]$timeoutSec = 25) {
@@ -220,18 +374,35 @@ function Format-Uptime($ts) {
 }
 
 function Get-AgVersion {
+    # 带缓存：只有日志（路径/大小/修改时间）变化时才重新扫描，避免定时全量读日志
     try {
-        if (Test-Path $LogFile) {
-            # 两种来源：启动横幅 "AdGuard Home, version vX.Y.Z" 与 updater 的 "current_version=vX.Y.Z"
-            $hits = Select-String -Path $LogFile `
-                        -Pattern 'AdGuard Home, version (v[0-9]+\.[0-9]+\.[0-9]+)|current_version=(v?[0-9]+\.[0-9]+\.[0-9]+)' `
-                        -ErrorAction SilentlyContinue
-            if ($hits) {
-                $m = $hits[-1].Matches[0]
-                if ($m.Groups[1].Value) { return $m.Groups[1].Value }
-                if ($m.Groups[2].Value) { return 'v' + $m.Groups[2].Value.TrimStart('v') }
-            }
+        if (-not $LogFile) { return '—' }
+        if (-not (Test-Path -LiteralPath $LogFile)) {
+            if ($script:verLogPath -eq $LogFile -and $script:verLogVal) { return $script:verLogVal }
+            return '—'
         }
+        $fi = New-Object System.IO.FileInfo($LogFile)
+        $key = [string]$fi.Length + '|' + [string]$fi.LastWriteTimeUtc.Ticks
+        if ($script:verLogPath -eq $LogFile -and $script:verLogKey -eq $key -and $script:verLogVal) {
+            return $script:verLogVal
+        }
+        # 两种来源：启动横幅 "AdGuard Home, version vX.Y.Z" 与 updater 的 "current_version=vX.Y.Z"
+        $hits = Select-String -Path $LogFile `
+                    -Pattern 'AdGuard Home, version (v[0-9]+\.[0-9]+\.[0-9]+)|current_version=(v?[0-9]+\.[0-9]+\.[0-9]+)' `
+                    -ErrorAction SilentlyContinue
+        $val = $null
+        if ($hits) {
+            $m = $hits[-1].Matches[0]
+            if ($m.Groups[1].Value) { $val = $m.Groups[1].Value }
+            elseif ($m.Groups[2].Value) { $val = 'v' + $m.Groups[2].Value.TrimStart('v') }
+        }
+        if ($val) {
+            $script:verLogPath = $LogFile
+            $script:verLogKey  = $key
+            $script:verLogVal  = $val
+            return $val
+        }
+        if ($script:verLogPath -eq $LogFile -and $script:verLogVal) { return $script:verLogVal }
     } catch { }
     return '—'
 }
@@ -239,28 +410,68 @@ function Get-AgVersion {
 # ---------- 版本比较与在线检测 ----------
 # 与 AdGuard Home 自己的 updater 同源：读 release 渠道的 version.json。
 # 该地址不走 CDN 大文件下载，只是一个小 JSON，实测 0.5 秒内返回。
-function ConvertTo-VerArray([string]$v) {
+# 版本解析：支持 v 前缀、预发布后缀（-beta.1）与构建元数据（+xxx）
+function ConvertTo-VerInfo([string]$v) {
     $s = ("$v").Trim()
     $s = $s -replace '^[vV]', ''
-    $s = ($s -split '[-+]')[0]
+    $plus = $s.IndexOf('+')
+    if ($plus -ge 0) { $s = $s.Substring(0, $plus) }
+    $pre = ''
+    $dash = $s.IndexOf('-')
+    if ($dash -ge 0) { $pre = $s.Substring($dash + 1); $s = $s.Substring(0, $dash) }
     $parts = $s -split '\.'
-    $out = @(0, 0, 0)
+    $nums = @(0, 0, 0)
     for ($i = 0; $i -lt 3; $i++) {
         $n = 0
         if ($i -lt $parts.Length) { [void][int]::TryParse($parts[$i], [ref]$n) }
-        $out[$i] = $n
+        $nums[$i] = $n
     }
-    return $out
+    return [pscustomobject]@{ Nums = $nums; Pre = $pre }
+}
+
+function Compare-VerPre([string]$a, [string]$b) {
+    # 语义化版本：预发布段逐段比较；纯数字段按数值，数字段低于字母段
+    $pa = @()
+    $pb = @()
+    if ($a) { $pa = @($a -split '\.') }
+    if ($b) { $pb = @($b -split '\.') }
+    $n = [Math]::Max($pa.Length, $pb.Length)
+    for ($i = 0; $i -lt $n; $i++) {
+        if ($i -ge $pa.Length) { return -1 }
+        if ($i -ge $pb.Length) { return 1 }
+        $x = [string]$pa[$i]; $y = [string]$pb[$i]
+        $nx = 0; $ny = 0
+        $ix = [int]::TryParse($x, [ref]$nx)
+        $iy = [int]::TryParse($y, [ref]$ny)
+        if ($ix -and $iy) {
+            if ($nx -lt $ny) { return -1 }
+            if ($nx -gt $ny) { return 1 }
+        } elseif ($ix -and -not $iy) {
+            return -1
+        } elseif (-not $ix -and $iy) {
+            return 1
+        } else {
+            $c = [string]::Compare($x, $y, [System.StringComparison]::Ordinal)
+            if ($c -lt 0) { return -1 }
+            if ($c -gt 0) { return 1 }
+        }
+    }
+    return 0
 }
 
 function Compare-Version([string]$a, [string]$b) {
-    $pa = ConvertTo-VerArray $a
-    $pb = ConvertTo-VerArray $b
+    $pa = ConvertTo-VerInfo $a
+    $pb = ConvertTo-VerInfo $b
     for ($i = 0; $i -lt 3; $i++) {
-        if ($pa[$i] -gt $pb[$i]) { return 1 }
-        if ($pa[$i] -lt $pb[$i]) { return -1 }
+        if ($pa.Nums[$i] -gt $pb.Nums[$i]) { return 1 }
+        if ($pa.Nums[$i] -lt $pb.Nums[$i]) { return -1 }
     }
-    return 0
+    $hasA = ($pa.Pre -ne '')
+    $hasB = ($pb.Pre -ne '')
+    if (-not $hasA -and -not $hasB) { return 0 }
+    if (-not $hasA) { return 1 }      # 正式版高于同号预发布版
+    if (-not $hasB) { return -1 }
+    return (Compare-VerPre $pa.Pre $pb.Pre)
 }
 
 function Get-LatestVersionSync([int]$timeoutMs = 8000) {
@@ -270,7 +481,7 @@ function Get-LatestVersionSync([int]$timeoutMs = 8000) {
         $req.Timeout = $timeoutMs
         $req.ReadWriteTimeout = $timeoutMs
         $req.UserAgent = 'AdGuardHomeConsole/1.3'
-        $req.Proxy = $null
+        # 不覆盖 Proxy：沿用系统代理设置，需要代理才能访问外网的环境也能检测
         $resp = $req.GetResponse()
         $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
         $txt = $sr.ReadToEnd()
@@ -295,6 +506,10 @@ function Get-LogLatestVersion {
 
 # 异步发起检测，避免卡住界面；结果由定时器轮询取回
 function Start-VersionCheck {
+    # 上一次还没结束就再点「检查更新」时，先中止旧请求
+    if ($script:verState -eq 'checking' -and $null -ne $script:verReq) {
+        try { $script:verReq.Abort() } catch { }
+    }
     $script:verState  = 'checking'
     $script:verLatest = ''
     $script:verNote   = ''
@@ -309,7 +524,7 @@ function Start-VersionCheck {
         $req.Timeout = 8000
         $req.ReadWriteTimeout = 8000
         $req.UserAgent = 'AdGuardHomeConsole/1.3'
-        $req.Proxy = $null
+        # 不覆盖 Proxy：沿用系统代理设置
         $script:verReq   = $req
         $script:verAsync = $req.BeginGetResponse($null, $null)
         Trace-Line ('BeginGetResponse ok, type=' + $script:verAsync.GetType().Name)
@@ -455,10 +670,29 @@ function Test-UpdatePackage([string]$path) {
 }
 
 function Get-SavedCred {
-    if (Test-Path $CredFile) {
-        try { return (Import-Clixml -Path $CredFile) } catch { return $null }
+    # 缓存已解密的凭据：每 4 秒轮询不再重复做 DPAPI 解密 / 读文件
+    if ($script:credCacheLoaded) { return $script:credCache }
+    $script:credCacheLoaded = $true
+    $script:credCache = $null
+    if (Test-Path -LiteralPath $CredFile) {
+        try { $script:credCache = Import-Clixml -Path $CredFile } catch { $script:credCache = $null }
     }
-    return $null
+    return $script:credCache
+}
+
+function Set-SavedCred($cred) {
+    $script:credCache = $cred
+    $script:credCacheLoaded = $true
+    try {
+        if (-not (Test-Path -LiteralPath $AppDir)) { New-Item -ItemType Directory -Path $AppDir -Force | Out-Null }
+        $cred | Export-Clixml -Path $CredFile -Force
+    } catch { }
+}
+
+function Clear-SavedCred {
+    $script:credCache = $null
+    $script:credCacheLoaded = $true
+    try { if (Test-Path -LiteralPath $CredFile) { Remove-Item -LiteralPath $CredFile -Force -ErrorAction SilentlyContinue } } catch { }
 }
 
 function Invoke-Api([string]$method, [string]$path, $body, $cred, [int]$timeoutSec = 5) {
@@ -479,16 +713,177 @@ function Invoke-Api([string]$method, [string]$path, $body, $cred, [int]$timeoutS
     return (Invoke-RestMethod @p)
 }
 
-function Get-ProtectionState {
-    if ($script:apiFail) { return $null }
+# 同步读取一次保护状态（只在用户点击「切换保护」时调用；日常展示走下面的异步探测）
+function Get-ProtectionStateSync($cred, [int]$timeoutSec = 5) {
+    if ($null -eq $cred) { return $null }
+    $s = Invoke-Api 'GET' '/control/status' $null $cred $timeoutSec
+    if ($null -eq $s) { return $null }
+    $names = @($s.PSObject.Properties.Name)
+    if ($names -notcontains 'protection_enabled') { return $null }
+    return [bool]$s.protection_enabled
+}
+
+function Test-Updating {
+    return (($null -ne $script:updRun) -or ($null -ne $script:updProc))
+}
+
+# ---- 保护状态：异步探测（不阻塞 UI 线程），约每 8 秒一次 ----
+function Start-ProtectionProbe {
+    if ($script:protChecking) { return }
+    if ((Get-SvcState) -ne 'Running') { return }
     $cred = Get-SavedCred
-    if (-not $cred) { return $null }
+    if ($null -eq $cred) {
+        $changed = $false
+        if ($null -ne $script:protKnown) { $script:protKnown = $null; $changed = $true }
+        if ($script:protNeedAuth) { $script:protNeedAuth = $false; $changed = $true }
+        if ($script:protErr) { $script:protErr = ''; $changed = $true }
+        if ($changed) { Update-ProtectionUI }
+        return
+    }
     try {
-        $s = Invoke-Api 'GET' '/control/status' $null $cred
-        return [bool]$s.protection_enabled
+        $pair = '{0}:{1}' -f $cred.UserName, $cred.GetNetworkCredential().Password
+        $auth = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pair))
+        $req = [System.Net.HttpWebRequest]::Create($script:WebUrl + '/control/status')
+        $req.Method = 'GET'
+        $req.Headers.Add('Authorization', $auth)
+        $req.Timeout = 4000
+        $req.ReadWriteTimeout = 4000
+        $req.UserAgent = 'AdGuardHomeConsole/1.3'
+        $req.Proxy = $null   # 本机面板直连
+        $script:protReq = $req
+        $script:protStart = Get-Date
+        $script:protLastStart = $script:protStart
+        $script:protChecking = $true
+        $script:protAsync = $req.BeginGetResponse($null, $null)
+        if ($null -ne $script:protTimer) { $script:protTimer.Start() }
+        Update-ProtectionUI
     } catch {
-        if ("$($_.Exception.Message)" -match '401|403') { $script:apiFail = $true }
-        return $null
+        $script:protChecking = $false
+        $script:protAsync = $null
+        $script:protReq = $null
+        $script:protErr = [string]$_.Exception.Message
+        Update-ProtectionUI
+    }
+}
+
+function Complete-ProtectionProbe {
+    if (-not $script:protChecking) { return }
+    $async = $script:protAsync
+    if ($null -eq $async -or $null -eq $script:protReq) {
+        $script:protChecking = $false
+        $script:protAsync = $null
+        $script:protReq = $null
+        return
+    }
+    if (-not $async.IsCompleted) {
+        if (((Get-Date) - $script:protStart).TotalSeconds -gt 5) {
+            try { $script:protReq.Abort() } catch { }
+            $script:protChecking = $false
+            $script:protAsync = $null
+            $script:protReq = $null
+            $script:protKnown = $null
+            $script:protErr = '请求超时'
+            Update-ProtectionUI
+        }
+        return
+    }
+    $resp = $null
+    try {
+        $resp = $script:protReq.EndGetResponse($async)
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+        $txt = $sr.ReadToEnd()
+        $sr.Close()
+        $resp.Close()
+        $resp = $null
+        $j = $txt | ConvertFrom-Json
+        if ($null -eq $j -or (@($j.PSObject.Properties.Name) -notcontains 'protection_enabled')) {
+            throw '响应中缺少 protection_enabled'
+        }
+        if ((Get-SvcState) -ne 'Running') {
+            $script:protKnown = $null
+        } else {
+            $script:protKnown = [bool]$j.protection_enabled
+        }
+        $script:protNeedAuth = $false
+        $script:protErr = ''
+        # 日志里读不到版本时，用运行中服务返回的版本兜底
+        if ($j.version) {
+            $v = ([string]$j.version).Trim()
+            if ($v -and ($script:Version -eq '—' -or -not $script:Version)) {
+                $script:Version = $v
+                if ($null -ne $script:lblCurVer) { $script:lblCurVer.Text = $script:Version }
+                $null = Update-VersionUI
+            }
+        }
+    } catch {
+        $err = $_
+        $code = 0
+        try {
+            if ($null -ne $err.Exception.Response -and $null -ne $err.Exception.Response.StatusCode) {
+                $code = [int]$err.Exception.Response.StatusCode
+            }
+        } catch { }
+        if ($code -eq 401 -or $code -eq 403) {
+            # 密码失效：清掉缓存与文件，允许下次重新输入（不再永久锁死）
+            Clear-SavedCred
+            $script:protKnown = $null
+            $script:protNeedAuth = $true
+            $script:protErr = ''
+        } else {
+            $script:protKnown = $null
+            $script:protErr = [string]$err.Exception.Message
+        }
+    } finally {
+        $script:protChecking = $false
+        $script:protAsync = $null
+        $script:protReq = $null
+        if ($null -ne $resp) { try { $resp.Dispose() } catch { } }
+        Update-ProtectionUI
+    }
+}
+
+function Reset-ProtectionProbe {
+    try { if ($script:protChecking -and $null -ne $script:protReq) { $script:protReq.Abort() } } catch { }
+    $script:protChecking = $false
+    $script:protAsync = $null
+    $script:protReq = $null
+    $script:protKnown = $null
+    $script:protErr = ''
+    $script:protNeedAuth = $false
+    $script:protLastStart = [DateTime]::MinValue
+}
+
+function Update-ProtectionUI {
+    if ($null -eq $script:lblProt -or $null -eq $script:btnProtect) { return }
+    $state = [string]$script:lastSvcState
+    if ($state -eq 'Running') {
+        if ($script:protKnown -eq $true) {
+            $script:lblProt.Text       = '已开启 · 广告与跟踪域名正在被拦截'
+            $script:lblProt.ForeColor  = $cGreen
+            $script:btnProtect.Text    = '暂停保护'
+        } elseif ($script:protKnown -eq $false) {
+            $script:lblProt.Text       = '已暂停 · 当前不做任何拦截'
+            $script:lblProt.ForeColor  = $cAmber
+            $script:btnProtect.Text    = '恢复保护'
+        } elseif ($script:protChecking) {
+            $script:lblProt.Text       = '正在读取保护状态…'
+            $script:lblProt.ForeColor  = $cSub
+            $script:btnProtect.Text    = '切换保护'
+        } elseif ($script:protNeedAuth -or $null -eq (Get-SavedCred)) {
+            $script:lblProt.Text       = '状态未知 · 需要一次面板密码验证'
+            $script:lblProt.ForeColor  = $cSub
+            $script:btnProtect.Text    = '切换保护'
+        } else {
+            $script:lblProt.Text       = '状态未知 · 暂时无法连接 AdGuard Home'
+            $script:lblProt.ForeColor  = $cSub
+            $script:btnProtect.Text    = '切换保护'
+        }
+        $script:btnProtect.Enabled = ((-not $script:toggling) -and (-not (Test-Updating)))
+    } else {
+        $script:lblProt.Text       = '服务未运行，过滤已随之中断'
+        $script:lblProt.ForeColor  = $cSub
+        $script:btnProtect.Text    = '暂停保护'
+        $script:btnProtect.Enabled = $false
     }
 }
 
@@ -497,19 +892,170 @@ function Get-ProtectionState {
 #  不声明感知时，150% 缩放由系统位图拉伸，文字与图标全部发虚。
 # ============================================================
 function Initialize-DpiAwareness {
+    param([bool]$ApplyDpi = $true)
     try {
-        Add-Type -TypeDefinition @'
+        if (-not ('AdgNative' -as [type])) {
+            Add-Type -TypeDefinition @'
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading;
 
-public static class AdgDpi
+public static class AdgNative
 {
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool SetProcessDPIAware();
+
+    // ---------- 服务 PID（QueryServiceStatusEx，免管理员、免枚举进程） ----------
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_STATUS_PROCESS {
+        public uint dwServiceType; public uint dwCurrentState; public uint dwControlsAccepted;
+        public uint dwWin32ExitCode; public uint dwServiceSpecificExitCode; public uint dwCheckPoint;
+        public uint dwWaitHint; public uint dwProcessId; public uint dwServiceFlags;
+    }
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr OpenSCManager(string machineName, string databaseName, uint dwDesiredAccess);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr OpenService(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool QueryServiceStatusEx(IntPtr hService, int infoLevel, IntPtr lpBuffer, uint cbBufSize, out uint pcbBytesNeeded);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool CloseServiceHandle(IntPtr hSCObject);
+
+    public static int GetServicePid(string serviceName)
+    {
+        IntPtr scm = IntPtr.Zero, svc = IntPtr.Zero, buf = IntPtr.Zero;
+        try {
+            scm = OpenSCManager(null, null, 0x0001);
+            if (scm == IntPtr.Zero) return 0;
+            svc = OpenService(scm, serviceName, 0x0004);
+            if (svc == IntPtr.Zero) return 0;
+            int size = Marshal.SizeOf(typeof(SERVICE_STATUS_PROCESS));
+            buf = Marshal.AllocHGlobal(size);
+            uint needed;
+            if (!QueryServiceStatusEx(svc, 0, buf, (uint)size, out needed)) return 0;
+            SERVICE_STATUS_PROCESS ssp = (SERVICE_STATUS_PROCESS)Marshal.PtrToStructure(buf, typeof(SERVICE_STATUS_PROCESS));
+            return (int)ssp.dwProcessId;
+        } catch { return 0; }
+        finally {
+            if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+            if (svc != IntPtr.Zero) CloseServiceHandle(svc);
+            if (scm != IntPtr.Zero) CloseServiceHandle(scm);
+        }
+    }
+
+    // ---------- 进程内存 / 启动时间：后台线程低频采样，避免在 UI 线程枚举进程 ----------
+    [DllImport("ntdll.dll")]
+    private static extern int NtQuerySystemInformation(int infoClass, IntPtr buffer, int bufferSize, out int returnLength);
+
+    private static readonly object _lock = new object();
+    private static Thread _watcher = null;
+    private static bool _watcherStarted = false;
+    private static volatile bool _watchStop = false;
+    private static volatile bool _wake = false;
+    private static volatile int _watchInterval = 30000;
+    private static string _watchService = "AdGuardHome";
+    private static long _snapPid = 0;
+    private static long _snapWs = 0;
+    private static long _snapCreate = 0;
+    private static long _snapTick = 0;
+
+    private static void QueryNative(int targetPid, out long ws, out long create)
+    {
+        ws = 0; create = 0;
+        int size = 1 << 20;
+        IntPtr buf = Marshal.AllocHGlobal(size);
+        try {
+            int status = 0, ret = 0;
+            for (int attempt = 0; attempt < 6; attempt++) {
+                status = NtQuerySystemInformation(5, buf, size, out ret);
+                if (status == unchecked((int)0xC0000004) || ret > size) {
+                    size = Math.Max(size * 2, ret + 65536);
+                    buf = Marshal.ReAllocHGlobal(buf, (IntPtr)size);
+                    continue;
+                }
+                break;
+            }
+            if (status != 0) return;
+            long off = 0;
+            while (true) {
+                IntPtr p = (IntPtr)((long)buf + off);
+                int next = Marshal.ReadInt32(p, 0x00);
+                long pid = Marshal.ReadIntPtr(p, 0x50).ToInt64();
+                if (pid == targetPid) {
+                    create = Marshal.ReadInt64(p, 0x20);
+                    ws = Marshal.ReadInt64(p, 0x90);
+                    return;
+                }
+                if (next == 0) break;
+                off += next;
+            }
+        } catch { }
+        finally { Marshal.FreeHGlobal(buf); }
+    }
+
+    private static void WatcherLoop()
+    {
+        while (!_watchStop) {
+            _wake = false;
+            try {
+                int pid = GetServicePid(_watchService);
+                long ws = 0, create = 0;
+                if (pid > 0) {
+                    if (IntPtr.Size == 8) { QueryNative(pid, out ws, out create); }
+                    if (ws <= 0 || create <= 0) {
+                        // 32 位进程或原生查询失败时的兜底（较慢，但在后台线程里执行）
+                        try {
+                            Process[] ps = Process.GetProcessesByName("AdGuardHome");
+                            if (ps.Length > 0) {
+                                if (ws <= 0) ws = (long)ps[0].WorkingSet64;
+                                if (create <= 0) { try { create = ps[0].StartTime.ToFileTime(); } catch { } }
+                                foreach (Process x in ps) x.Dispose();
+                            }
+                        } catch { }
+                    }
+                }
+                lock (_lock) {
+                    _snapPid = pid;
+                    _snapWs = ws;
+                    _snapCreate = create;
+                    _snapTick = DateTime.UtcNow.Ticks;
+                }
+            } catch { }
+            for (int i = 0; i < _watchInterval / 200 && !_watchStop; i++) {
+                if (_wake) break;
+                Thread.Sleep(200);
+            }
+        }
+    }
+
+    public static void StartProcWatcher(string serviceName, int intervalMs)
+    {
+        if (intervalMs < 5000) intervalMs = 5000;
+        _watchService = serviceName;
+        _watchInterval = intervalMs;
+        if (_watcherStarted) return;
+        _watcherStarted = true;
+        _watchStop = false;
+        _watcher = new Thread(WatcherLoop);
+        _watcher.IsBackground = true;
+        _watcher.Name = "AdgProcWatcher";
+        _watcher.Start();
+    }
+
+    public static void RequestProcRefresh() { _wake = true; }
+
+    // 返回 long[4]: pid, workingSetBytes, createFileTimeUtc, snapshotUtcTicks
+    public static long[] GetProcSnapshot()
+    {
+        lock (_lock) { return new long[] { _snapPid, _snapWs, _snapCreate, _snapTick }; }
+    }
 }
 '@ -ErrorAction Stop
-        return [AdgDpi]::SetProcessDPIAware()
+        }
+        if (-not $ApplyDpi) { return $false }
+        return [AdgNative]::SetProcessDPIAware()
     } catch {
         return $false
     }
@@ -535,9 +1081,11 @@ if ($Action -ne 'gui') {
 # ============================================================
 #  依赖与缩放基准
 # ============================================================
-$script:dpiAware = $true
-if ($SkipDpi) { $script:dpiAware = $false }
-else { $script:dpiAware = Initialize-DpiAwareness }
+$script:dpiAware = $false
+if ($SkipDpi) { $script:dpiAware = Initialize-DpiAwareness $false }
+else { $script:dpiAware = Initialize-DpiAwareness $true }
+# 启动后台进程信息采样线程：每 60 秒更新一次 PID / 内存 / 启动时间（不占用 UI 线程）
+try { [AdgNative]::StartProcWatcher($ServiceName, 60000) } catch { }
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -790,7 +1338,6 @@ $fLink  = New-Font 'Microsoft YaHei UI' 9 ([System.Drawing.FontStyle]::Underline
 $fSmall = New-Font 'Microsoft YaHei UI' 8.5 $null
 $fNote  = New-Font 'Microsoft YaHei UI' 8 $null
 
-$script:apiFail   = $false
 $script:Version   = Get-AgVersion
 
 # 版本检测的运行时状态
@@ -1081,6 +1628,7 @@ if (-not ($SelfTest -or $PickZip -or $CheckVersion -or $TryBuiltinUpdate) -and -
     }
     $LogFile = Join-Path $InstallDir 'AdGuardHome.log'
     $ExePath = Join-Path $InstallDir 'AdGuardHome.exe'
+    Update-AdgConfigInfo $InstallDir
     $script:Version = Get-AgVersion
 }
 
@@ -1122,9 +1670,9 @@ $script:lblDetail = New-Label '' 48 56 390 20 $fSmall $cSub $card1
 $card2 = New-Card 24 190 452 192
 $infoRows = @(
     @{ K = '安装位置';     V = $InstallDir },
-    @{ K = 'Web 管理面板'; V = "http://127.0.0.1:$WebPort" },
-    @{ K = 'DNS 监听端口'; V = '53（TCP / UDP）' },
-    @{ K = '开机自启';     V = '自动' },
+    @{ K = 'Web 管理面板'; V = $script:WebDisplay },
+    @{ K = 'DNS 监听端口'; V = $script:DnsPortText },
+    @{ K = '开机自启';     V = $script:StartModeText },
     @{ K = '当前版本';     V = $script:Version },
     @{ K = '最新版本';     V = '检测中…' }
 )
@@ -1146,6 +1694,9 @@ foreach ($row in $infoRows) {
     } else {
         $lbl = New-Label $row.V 150 $ry 290 22 $fBody $cText $card2
         if ($row.K -eq '当前版本') { $script:lblCurVer = $lbl }
+        elseif ($row.K -eq 'Web 管理面板') { $script:lblWeb = $lbl }
+        elseif ($row.K -eq 'DNS 监听端口') { $script:lblDns = $lbl }
+        elseif ($row.K -eq '开机自启') { $script:lblStartMode = $lbl }
     }
     $ry += 28
 }
@@ -1170,19 +1721,43 @@ $null = New-Label '提示：本机 DNS 指向 127.0.0.1，停止服务会导致�
 # ============================================================
 #  交互逻辑
 # ============================================================
+function Get-AdgProcInfo {
+    # 直接读取后台采样线程的快照（微秒级），不再在 UI 线程枚举进程
+    try {
+        if (-not ('AdgNative' -as [type])) { return $null }
+        $snap = [AdgNative]::GetProcSnapshot()
+        if ($null -eq $snap -or $snap.Length -lt 4 -or $snap[0] -le 0) { return $null }
+        $pid0 = [int]$snap[0]
+        $ws = [int64]$snap[1]
+        $createFt = [int64]$snap[2]
+        $info = @{ Pid = $pid0; MemMB = $null; Uptime = '' }
+        if ($ws -gt 0) { $info.MemMB = [Math]::Round($ws / 1MB, 1) }
+        if ($createFt -gt 0) {
+            try {
+                $start = [DateTime]::FromFileTimeUtc($createFt).ToLocalTime()
+                $info.Uptime = Format-Uptime $start
+            } catch { }
+        }
+        return $info
+    } catch {
+        return $null
+    }
+}
+
 function Refresh-UI {
+    # 只做轻量本机查询并刷新界面，不发任何同步网络请求（保护状态走异步探测）
     $state = Get-SvcState
-    $proc  = $null
-    try { $proc = Get-Process -Name 'AdGuardHome' -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { }
+    $script:lastSvcState = $state
 
     if ($state -eq 'Running') {
         $script:dotColor           = $cGreen
         $script:lblState.ForeColor = $cGreen
         $script:lblState.Text      = '服务运行中'
-        if ($proc) {
-            $mb = [Math]::Round($proc.WorkingSet64 / 1MB, 1)
-            $line = "PID $($proc.Id) · 内存 $mb MB"
-            try { $line += ' · 已运行 ' + (Format-Uptime $proc.StartTime) } catch { }
+        $info = Get-AdgProcInfo
+        if ($null -ne $info) {
+            $line = "PID $($info.Pid)"
+            if ($null -ne $info.MemMB) { $line += " · 内存 $($info.MemMB) MB" }
+            if ($info.Uptime) { $line += ' · 已运行 ' + $info.Uptime }
             $script:lblDetail.Text = $line
         } else {
             $script:lblDetail.Text = '进程信息读取中…'
@@ -1201,44 +1776,32 @@ function Refresh-UI {
         $script:lblDetail.Text     = "未安装名为 $ServiceName 的 Windows 服务"
     }
     else {
+        # StartPending / StopPending / PausePending / ContinuePending / Paused 等过渡状态
+        $pendingText = @{
+            StartPending    = '正在启动…'
+            StopPending     = '正在停止…'
+            PausePending    = '正在暂停…'
+            ContinuePending = '正在继续…'
+            Paused          = '服务已暂停'
+        }
+        $txt = if ($pendingText.ContainsKey($state)) { $pendingText[$state] } else { "状态：$state" }
         $script:dotColor           = $cAmber
         $script:lblState.ForeColor = $cAmber
-        $script:lblState.Text      = '正在' + $state
-        $script:lblDetail.Text     = '请稍候…'
+        $script:lblState.Text      = $txt
+        $script:lblDetail.Text     = if ($state -eq 'Paused') { '服务已被暂停' } else { '请稍候…' }
     }
 
     $script:dot.Invalidate()
-    $script:btnStart.Enabled   = ($state -ne 'Running' -and $state -ne 'Missing')
-    $script:btnStop.Enabled    = ($state -eq 'Running')
-    $script:btnRestart.Enabled = ($state -ne 'Missing')
+    $busy = Test-Updating
+    $script:btnStart.Enabled   = ($state -ne 'Running' -and $state -ne 'Missing' -and -not $busy)
+    $script:btnStop.Enabled    = ($state -eq 'Running' -and -not $busy)
+    $script:btnRestart.Enabled = ($state -ne 'Missing' -and -not $busy)
 
-    if ($state -eq 'Running') {
-        $p = Get-ProtectionState
-        if ($p -eq $true) {
-            $script:lblProt.Text       = '已开启 · 广告与跟踪域名正在被拦截'
-            $script:lblProt.ForeColor  = $cGreen
-            $script:btnProtect.Text    = '暂停保护'
-            $script:btnProtect.Enabled = $true
-        }
-        elseif ($p -eq $false) {
-            $script:lblProt.Text       = '已暂停 · 当前不做任何拦截'
-            $script:lblProt.ForeColor  = $cAmber
-            $script:btnProtect.Text    = '恢复保护'
-            $script:btnProtect.Enabled = $true
-        }
-        else {
-            $script:lblProt.Text       = '状态未知 · 需要一次面板密码验证'
-            $script:lblProt.ForeColor  = $cSub
-            $script:btnProtect.Text    = '暂停保护'
-            $script:btnProtect.Enabled = $true
-        }
+    if ($null -ne $script:lblStartMode -and $script:StartModeText -and $script:lblStartMode.Text -ne $script:StartModeText) {
+        $script:lblStartMode.Text = $script:StartModeText
     }
-    else {
-        $script:lblProt.Text       = '服务未运行，过滤已随之中断'
-        $script:lblProt.ForeColor  = $cSub
-        $script:btnProtect.Text    = '暂停保护'
-        $script:btnProtect.Enabled = $false
-    }
+
+    Update-ProtectionUI
 }
 
 function Do-UIAction([string]$act) {
@@ -1264,7 +1827,10 @@ function Do-UIAction([string]$act) {
         $want = 'Running'
         if ($act -eq 'stop') { $want = 'Stopped' }
         $ok = Wait-State $want 25
+        try { [AdgNative]::RequestProcRefresh() } catch { }
+        Reset-ProtectionProbe
         Refresh-UI
+        if ((Get-SvcState) -eq 'Running') { Start-ProtectionProbe }
         if (-not $ok) {
             [System.Windows.Forms.MessageBox]::Show("服务没有进入预期状态，当前状态：$((Get-SvcState))`n`n可以点「查看日志」看看具体原因。", '未成功', 'OK', 'Warning') | Out-Null
         }
@@ -1315,34 +1881,82 @@ function Show-PasswordDialog {
 }
 
 function Toggle-Protection {
-    $cur = Get-ProtectionState
-    $target = $true
-    if ($cur -eq $true) { $target = $false }
-
-    $cred = Get-SavedCred
-    if (-not $cred) {
-        $pwd = Show-PasswordDialog '「暂停保护」'
-        if (-not $pwd) { return }
-        $secure = ConvertTo-SecureString $pwd -AsPlainText -Force
-        $cred = New-Object System.Management.Automation.PSCredential('admin', $secure)
-    }
-
-    $script:apiFail = $false
+    if ($script:toggling) { return }
+    $script:toggling = $true
+    $script:form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
     try {
-        $null = Invoke-Api 'POST' '/control/protection' @{ enabled = $target } $cred
-        $cred | Export-Clixml -Path $CredFile -Force
-        $script:lblProt.Text = '正在切换…'
-        Start-Sleep -Milliseconds 400
-    } catch {
-        $msg = "$($_.Exception.Message)"
-        if ($msg -match '401|403') {
-            Remove-Item $CredFile -Force -ErrorAction SilentlyContinue
-            [System.Windows.Forms.MessageBox]::Show('面板密码不正确（可能被改过），请重新点击按钮再输入一次。', '验证失败', 'OK', 'Warning') | Out-Null
-        } else {
-            [System.Windows.Forms.MessageBox]::Show("切换失败：$msg`n`n如果服务刚启动，稍等几秒再试。", '出错了', 'OK', 'Error') | Out-Null
+        $cred = Get-SavedCred
+        $justEntered = $false
+        if ($null -eq $cred) {
+            $pwd = Show-PasswordDialog '「暂停保护」'
+            if (-not $pwd) { return }
+            $secure = ConvertTo-SecureString $pwd -AsPlainText -Force
+            $cred = New-Object System.Management.Automation.PSCredential('admin', $secure)
+            $justEntered = $true
         }
+
+        # 关键：先读取真实状态，再决定切换方向；状态未知时绝不盲目发送 enabled=true
+        $cur = $null
+        try {
+            $cur = Get-ProtectionStateSync $cred 5
+        } catch {
+            $err = $_
+            $msg = "$($err.Exception.Message)"
+            $code = Get-ApiStatusCode $err
+            if ($code -eq 401 -or $code -eq 403 -or $msg -match '401|403') {
+                Clear-SavedCred
+                $script:protKnown = $null
+                $script:protNeedAuth = $true
+                $script:protErr = ''
+                if ($justEntered) {
+                    [System.Windows.Forms.MessageBox]::Show('面板密码不正确，请重新点击按钮再输入一次。', '验证失败', 'OK', 'Warning') | Out-Null
+                } else {
+                    [System.Windows.Forms.MessageBox]::Show('面板密码验证失败（可能被改过），请重新点击按钮再输入一次。', '验证失败', 'OK', 'Warning') | Out-Null
+                }
+            } else {
+                [System.Windows.Forms.MessageBox]::Show("无法读取当前保护状态：$msg`n`n本次没有执行切换，请稍后再试。", '出错了', 'OK', 'Error') | Out-Null
+            }
+            return
+        }
+        if ($null -eq $cur) {
+            [System.Windows.Forms.MessageBox]::Show('AdGuard Home 返回的状态无法识别，本次未执行切换。', '出错了', 'OK', 'Warning') | Out-Null
+            return
+        }
+
+        # 验证通过：保存密码并记录当前真实状态
+        Set-SavedCred $cred
+        $script:protKnown = $cur
+        $script:protNeedAuth = $false
+        $script:protErr = ''
+        Update-ProtectionUI
+
+        $target = -not $cur
+        try {
+            $null = Invoke-Api 'POST' '/control/protection' @{ enabled = $target } $cred 5
+            $script:protKnown = $target
+            $script:protNeedAuth = $false
+            $script:protErr = ''
+            # 约 8 秒后再异步校验一次，确保与服务端一致
+            $script:protLastStart = Get-Date
+        } catch {
+            $err = $_
+            $msg = "$($err.Exception.Message)"
+            $code = Get-ApiStatusCode $err
+            if ($code -eq 401 -or $code -eq 403 -or $msg -match '401|403') {
+                Clear-SavedCred
+                $script:protKnown = $null
+                $script:protNeedAuth = $true
+                [System.Windows.Forms.MessageBox]::Show('面板密码验证失败（可能被改过），请重新点击按钮再输入一次。', '验证失败', 'OK', 'Warning') | Out-Null
+            } else {
+                $script:protKnown = $cur   # 切换失败，保持切换前的真实状态
+                [System.Windows.Forms.MessageBox]::Show("切换失败：$msg`n`n如果服务刚启动，稍等几秒再试。", '出错了', 'OK', 'Error') | Out-Null
+            }
+        }
+    } finally {
+        $script:toggling = $false
+        $script:form.Cursor = [System.Windows.Forms.Cursors]::Default
+        Refresh-UI
     }
-    Refresh-UI
 }
 
 # ---- 版本状态渲染 ----
@@ -1358,38 +1972,48 @@ function Set-VerAction([string]$text, $color, [bool]$clickable) {
 
 function Update-VersionUI {
     if ($null -eq $script:lblLatest -or $null -eq $script:lblVerAct) { return }
+    $tipTxt = ''
 
     if ($script:verBusy) {
         Set-VerAction $script:verBusyText $cSub $false
-        return
     }
-
-    if ($script:verState -eq 'checking') {
+    elseif ($script:verState -eq 'checking') {
         $script:lblLatest.Text      = '—'
         $script:lblLatest.ForeColor = $cSub
         Set-VerAction '检测中…' $cSub $false
-        return
+        $tipTxt = '正在向 static.adtidy.org 查询最新版本清单'
     }
-    if ($script:verState -eq 'fail') {
+    elseif ($script:verState -eq 'fail') {
         $script:lblLatest.Text      = '—'
         $script:lblLatest.ForeColor = $cSub
         Set-VerAction '检测失败，点「检查更新」重试' $cSub $false
-        return
+        $tipTxt = '在线检测失败，可以点「检查更新」重试'
+    }
+    else {
+        $cmp = Compare-Version $script:verLatest $script:Version
+        $fromLog = ($script:verNote -eq '来自日志')
+        if ($fromLog) { $tipTxt = '在线检测失败，最新版本号取自 AdGuard Home 日志中的上一条记录' }
+        if ($cmp -gt 0) {
+            $script:lblLatest.Text      = "$($script:verLatest)"
+            $script:lblLatest.ForeColor = $cAmber
+            Set-VerAction '更新版本' $cAmber $true
+        } elseif ($cmp -lt 0) {
+            $script:lblLatest.Text      = "$($script:verLatest)"
+            $script:lblLatest.ForeColor = $cSub
+            Set-VerAction '本机更高' $cSub $false
+        } else {
+            $script:lblLatest.Text      = "$($script:verLatest)"
+            $script:lblLatest.ForeColor = $cText
+            if ($fromLog) { Set-VerAction '已是最新（日志）' $cGreen $false }
+            else { Set-VerAction '已是最新' $cGreen $false }
+        }
     }
 
-    $cmp = Compare-Version $script:verLatest $script:Version
-    if ($cmp -gt 0) {
-        $script:lblLatest.Text      = "$($script:verLatest)"
-        $script:lblLatest.ForeColor = $cAmber
-        Set-VerAction '更新版本' $cAmber $true
-    } elseif ($cmp -lt 0) {
-        $script:lblLatest.Text      = "$($script:verLatest)"
-        $script:lblLatest.ForeColor = $cSub
-        Set-VerAction '本机更高' $cSub $false
-    } else {
-        $script:lblLatest.Text      = "$($script:verLatest)"
-        $script:lblLatest.ForeColor = $cText
-        Set-VerAction '已是最新' $cGreen $false
+    if ($null -ne $script:tip) {
+        try {
+            $script:tip.SetToolTip($script:lblLatest, $tipTxt)
+            $script:tip.SetToolTip($script:lblVerAct, $tipTxt)
+        } catch { }
     }
 }
 
@@ -1420,56 +2044,146 @@ function Get-ApiErrorText($err) {
     try { return [string]$err.Exception.Message } catch { return '未知错误' }
 }
 
-# 调用 AdGuard Home 自己的更新流程：
-#   1) POST /control/version.json {recheck_now:true} 让它自己重新检查版本（会同时刷新它内部的待更新版本）
-#   2) POST /control/update 触发下载、校验、替换；该请求会阻塞到更新完成才返回，失败时返回 500 + 错误文字
-# 返回 @{ Ok; Message; ReleaseUrl; NewVersion }
-function Invoke-AdgBuiltinUpdate {
-    $res = @{
+# ============================================================
+#  内置更新：自包含后台工作脚本（在独立 runspace 中运行，不阻塞界面）
+#  入参：BaseUrl, User, Pass, OldVer, UpdateTimeoutSec, VerifyTimeoutSec
+#  返回：@{ Ok; Message; ReleaseUrl; NewVersion; AuthFailed; AuthOk }
+# ============================================================
+$script:BuiltinUpdateWorker = {
+    param(
+        [string]$BaseUrl,
+        [string]$User,
+        [string]$Pass,
+        [string]$OldVer,
+        [int]$UpdateTimeoutSec = 180,
+        [int]$VerifyTimeoutSec = 90
+    )
+    $res = [pscustomobject]@{
         Ok         = $false
         Message    = ''
         ReleaseUrl = 'https://github.com/AdguardTeam/AdGuardHome/releases/latest'
         NewVersion = ''
+        AuthFailed = $false
+        AuthOk     = $false
+    }
+    $pair = '{0}:{1}' -f $User, $Pass
+    $auth = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pair))
+
+    function Get-WorkerErrCode($err) {
+        try {
+            if ($null -ne $err.Exception.Response -and $null -ne $err.Exception.Response.StatusCode) {
+                return [int]$err.Exception.Response.StatusCode
+            }
+        } catch { }
+        return 0
     }
 
-    if ((Get-SvcState) -ne 'Running') {
-        $res.Message = 'AdGuard Home 服务未在运行，无法调用内置更新'
-        return $res
+    function Get-WorkerErrText($err) {
+        try {
+            if ($null -ne $err.ErrorDetails -and $err.ErrorDetails.Message) {
+                $t = ([string]$err.ErrorDetails.Message) -replace '<[^>]+>', ' ' -replace '\s+', ' '
+                $t = $t.Trim()
+                if ($t.Length -gt 200) { $t = $t.Substring(0, 200) + '…' }
+                if ($t) { return $t }
+            }
+        } catch { }
+        try { return [string]$err.Exception.Message } catch { return '未知错误' }
     }
 
-    # 内置更新接口需要面板密码（Basic 认证）：已保存过就直接用，否则问一次
-    $cred = Get-SavedCred
-    $freshCred = $false
-    if (-not $cred) {
-        $pwd = Show-PasswordDialog '「内置更新」'
-        if (-not $pwd) { $res.Message = '没有验证面板密码，无法调用内置更新'; return $res }
-        $secure = ConvertTo-SecureString $pwd -AsPlainText -Force
-        $cred = New-Object System.Management.Automation.PSCredential('admin', $secure)
-        $freshCred = $true
+    function Invoke-WorkerApi {
+        param([string]$Method, [string]$Path, $Body, [int]$TimeoutSec = 10)
+        $p = @{
+            Uri             = $BaseUrl + $Path
+            Method          = $Method
+            Headers         = @{ Authorization = $auth }
+            TimeoutSec      = $TimeoutSec
+            UseBasicParsing = $true
+            ErrorAction     = 'Stop'
+        }
+        if ($null -ne $Body) {
+            $p.Body = ($Body | ConvertTo-Json -Compress)
+            $p.ContentType = 'application/json'
+        }
+        return (Invoke-RestMethod @p)
     }
 
-    $oldVer = $script:Version
+    function ConvertTo-WorkerVer([string]$v) {
+        $s = ("$v").Trim()
+        $s = $s -replace '^[vV]', ''
+        $plus = $s.IndexOf('+')
+        if ($plus -ge 0) { $s = $s.Substring(0, $plus) }
+        $pre = ''
+        $dash = $s.IndexOf('-')
+        if ($dash -ge 0) { $pre = $s.Substring($dash + 1); $s = $s.Substring(0, $dash) }
+        $parts = $s -split '\.'
+        $nums = @(0, 0, 0)
+        for ($i = 0; $i -lt 3; $i++) {
+            $n = 0
+            if ($i -lt $parts.Length) { [void][int]::TryParse($parts[$i], [ref]$n) }
+            $nums[$i] = $n
+        }
+        return [pscustomobject]@{ Nums = $nums; Pre = $pre }
+    }
+
+    function Compare-WorkerPre([string]$a, [string]$b) {
+        $pa = @(); $pb = @()
+        if ($a) { $pa = @($a -split '\.') }
+        if ($b) { $pb = @($b -split '\.') }
+        $n = [Math]::Max($pa.Length, $pb.Length)
+        for ($i = 0; $i -lt $n; $i++) {
+            if ($i -ge $pa.Length) { return -1 }
+            if ($i -ge $pb.Length) { return 1 }
+            $x = [string]$pa[$i]; $y = [string]$pb[$i]
+            $nx = 0; $ny = 0
+            $ix = [int]::TryParse($x, [ref]$nx)
+            $iy = [int]::TryParse($y, [ref]$ny)
+            if ($ix -and $iy) {
+                if ($nx -lt $ny) { return -1 }
+                if ($nx -gt $ny) { return 1 }
+            } elseif ($ix -and -not $iy) { return -1 }
+            elseif (-not $ix -and $iy) { return 1 }
+            else {
+                $c = [string]::Compare($x, $y, [System.StringComparison]::Ordinal)
+                if ($c -lt 0) { return -1 }
+                if ($c -gt 0) { return 1 }
+            }
+        }
+        return 0
+    }
+
+    function Compare-WorkerVer([string]$a, [string]$b) {
+        $pa = ConvertTo-WorkerVer $a
+        $pb = ConvertTo-WorkerVer $b
+        for ($i = 0; $i -lt 3; $i++) {
+            if ($pa.Nums[$i] -gt $pb.Nums[$i]) { return 1 }
+            if ($pa.Nums[$i] -lt $pb.Nums[$i]) { return -1 }
+        }
+        $hasA = ($pa.Pre -ne ''); $hasB = ($pb.Pre -ne '')
+        if (-not $hasA -and -not $hasB) { return 0 }
+        if (-not $hasA) { return 1 }
+        if (-not $hasB) { return -1 }
+        return (Compare-WorkerPre $pa.Pre $pb.Pre)
+    }
+
+    # 1) 让 AdGuard Home 自己重新检查可用版本
     $vinfo = $null
     try {
-        $vinfo = Invoke-Api 'POST' '/control/version.json' @{ recheck_now = $true } $cred 20
+        $vinfo = Invoke-WorkerApi 'POST' '/control/version.json' @{ recheck_now = $true } 20
+        $res.AuthOk = $true
     } catch {
         $e = $_
-        $code = Get-ApiStatusCode $e
+        $code = Get-WorkerErrCode $e
         if ($code -eq 401 -or $code -eq 403) {
-            Remove-Item $CredFile -Force -ErrorAction SilentlyContinue
-            $res.Message = '面板密码验证失败（HTTP ' + $code + '），请重新点击「更新版本」再输入一次'
+            $res.AuthFailed = $true
+            $res.Message = '面板密码验证失败（HTTP ' + $code + '），请重新输入一次'
         } elseif ($code -ge 500) {
-            $res.Message = 'AdGuard Home 检查更新失败：' + (Get-ApiErrorText $e)
+            $res.Message = 'AdGuard Home 检查更新失败：' + (Get-WorkerErrText $e)
         } else {
-            $res.Message = '无法连接 AdGuard Home 的更新接口：' + (Get-ApiErrorText $e)
+            $res.Message = '无法连接 AdGuard Home 的更新接口：' + (Get-WorkerErrText $e)
         }
         return $res
     }
-    # 验证通过就把密码存下来，之后「暂停保护」/ 更新都不用再输
-    if ($freshCred) { try { $cred | Export-Clixml -Path $CredFile -Force } catch { } }
-    $script:apiFail = $false
 
-    # 优先用 AdGuard Home 自己返回的公告链接（指向对应版本的 GitHub Release 页面）
     if ($vinfo -and $vinfo.announcement_url) {
         $u = [string]$vinfo.announcement_url
         if ($u -match '^https://github\.com/AdguardTeam/AdGuardHome/releases') { $res.ReleaseUrl = $u }
@@ -1481,8 +2195,8 @@ function Invoke-AdgBuiltinUpdate {
     $newVer = ''
     if ($vinfo -and $vinfo.new_version) { $newVer = [string]$vinfo.new_version }
     $res.NewVersion = $newVer
-    if (-not $newVer -or (Compare-Version $newVer $oldVer) -le 0) {
-        $res.Message = 'AdGuard Home 自己检查后没有发现比当前 ' + $oldVer + ' 更新的版本'
+    if (-not $newVer -or (Compare-WorkerVer $newVer $OldVer) -le 0) {
+        $res.Message = 'AdGuard Home 自己检查后没有发现比当前 ' + $OldVer + ' 更新的版本'
         return $res
     }
     if ($null -ne $vinfo.can_autoupdate -and -not [bool]$vinfo.can_autoupdate) {
@@ -1490,44 +2204,200 @@ function Invoke-AdgBuiltinUpdate {
         return $res
     }
 
-    # 真正开始更新：下载、解包、校验配置、备份、替换，全部在这一次请求里完成
+    # 2) 触发内置更新：下载/校验/替换/重启都由 AdGuard Home 自己完成。
+    #    请求可能因服务重启而断连，也可能耗时较长，因此不把“请求异常”直接当失败，
+    #    而是继续轮询 /control/status，确认版本是否真的升上去了。
+    $updateErr = ''
+    $rejected = $false
     try {
-        $null = Invoke-Api 'POST' '/control/update' $null $cred 60
+        $null = Invoke-WorkerApi 'POST' '/control/update' $null $UpdateTimeoutSec
     } catch {
         $e = $_
-        $code = Get-ApiStatusCode $e
-        $detail = Get-ApiErrorText $e
+        $code = Get-WorkerErrCode $e
         if ($code -eq 401 -or $code -eq 403) {
-            Remove-Item $CredFile -Force -ErrorAction SilentlyContinue
+            $res.AuthFailed = $true
             $res.Message = '面板密码验证失败（HTTP ' + $code + '）'
+            return $res
         } elseif ($code -eq 400) {
-            $res.Message = 'AdGuard Home 拒绝了更新请求：' + $detail
-        } elseif ($code -gt 0) {
-            $res.Message = '内置更新失败（HTTP ' + $code + '）：' + $detail
+            $rejected = $true
+            $updateErr = 'AdGuard Home 拒绝了更新请求：' + (Get-WorkerErrText $e)
         } else {
-            $res.Message = '内置更新失败：' + $detail
+            $updateErr = '更新请求未正常返回（' + (Get-WorkerErrText $e) + '）'
         }
+    }
+    if ($rejected) {
+        $res.Message = $updateErr
         return $res
     }
 
-    # 接口返回 200 后 AdGuard Home 会自己重启服务，等新版本真正上线
-    $deadline = (Get-Date).AddSeconds(45)
+    # 3) 轮询确认新版本真正上线（重启期间 connection refused 属正常，继续等）
+    $deadline = (Get-Date).AddSeconds($VerifyTimeoutSec)
+    $lastSeen = ''
     while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Milliseconds 1000
+        Start-Sleep -Milliseconds 2000
         try {
-            $st = Invoke-Api 'GET' '/control/status' $null $cred 5
+            $st = Invoke-WorkerApi 'GET' '/control/status' $null 5
             $sv = ''
             if ($st -and $st.version) { $sv = [string]$st.version }
-            if ($sv -and (Compare-Version $sv $oldVer) -gt 0) {
+            if ($sv) { $lastSeen = $sv }
+            if ($sv -and (Compare-WorkerVer $sv $OldVer) -gt 0) {
                 $res.Ok         = $true
                 $res.NewVersion = $sv
                 $res.Message    = '已更新到 ' + $sv
+                $res.AuthOk     = $true
                 return $res
             }
-        } catch { }
+        } catch {
+            $e = $_
+            if ((Get-WorkerErrCode $e) -eq 401 -or (Get-WorkerErrCode $e) -eq 403) {
+                $res.AuthFailed = $true
+                $res.Message = '面板密码验证失败（HTTP 401），请重新输入一次'
+                return $res
+            }
+        }
     }
-    $res.Message = '内置更新接口返回成功，但 45 秒内没有等到新版本上线，请稍后点「检查更新」确认'
+    $seen = if ($lastSeen) { '当前仍是 ' + $lastSeen } else { '服务暂时没有响应' }
+    if ($updateErr) {
+        $res.Message = $updateErr + '，且 ' + $VerifyTimeoutSec + ' 秒内未确认新版本上线（' + $seen + '）'
+    } else {
+        $res.Message = '内置更新接口返回成功，但 ' + $VerifyTimeoutSec + ' 秒内没有等到新版本上线（' + $seen + '）'
+    }
     return $res
+}
+
+# 同步执行版：仅用于命令行 -TryBuiltinUpdate 排障（图形界面走下面的后台 runspace）
+function Invoke-AdgBuiltinUpdate {
+    $res = [pscustomobject]@{
+        Ok = $false; Message = ''; ReleaseUrl = 'https://github.com/AdguardTeam/AdGuardHome/releases/latest'
+        NewVersion = ''; AuthFailed = $false; AuthOk = $false
+    }
+    if ((Get-SvcState) -ne 'Running') {
+        $res.Message = 'AdGuard Home 服务未在运行，无法调用内置更新'
+        return $res
+    }
+    $cred = Get-SavedCred
+    if ($null -eq $cred) {
+        $res.Message = '没有已保存的面板密码；请先在图形界面验证一次后再试'
+        return $res
+    }
+    $r = & $script:BuiltinUpdateWorker $script:WebUrl ([string]$cred.UserName) ([string]$cred.GetNetworkCredential().Password) ([string]$script:Version) 180 90
+    if ($null -eq $r) {
+        $res.Message = '内置更新任务没有返回结果'
+        return $res
+    }
+    return $r
+}
+
+# 异步发起内置更新（后台 runspace），失败/完成由主定时器 Complete-BuiltinUpdateIfDone 取回
+function Start-BuiltinUpdateAsync([System.Management.Automation.PSCredential]$cred) {
+    if ($null -ne $script:updRun) { return }
+    $rs = $null; $ps = $null
+    try {
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.Open()
+        $ps = [powershell]::Create()
+        $ps.Runspace = $rs
+        $null = $ps.AddScript($script:BuiltinUpdateWorker.ToString())
+        $null = $ps.AddArgument($script:WebUrl)
+        $null = $ps.AddArgument([string]$cred.UserName)
+        $null = $ps.AddArgument([string]$cred.GetNetworkCredential().Password)
+        $null = $ps.AddArgument([string]$script:Version)
+        $null = $ps.AddArgument(180)
+        $null = $ps.AddArgument(90)
+        $handle = $ps.BeginInvoke()
+        $script:updRun = @{ Runspace = $rs; PS = $ps; Handle = $handle; Cred = $cred }
+        $script:verBusy = $true
+        $script:verBusyText = '内置更新中…'
+        $null = Update-VersionUI
+        Refresh-UI
+        Trace-Line 'builtin update started (background runspace)'
+    } catch {
+        try { if ($null -ne $ps) { $ps.Dispose() } } catch { }
+        try { if ($null -ne $rs) { $rs.Close(); $rs.Dispose() } } catch { }
+        $script:updRun = $null
+        $script:verBusy = $false
+        $null = Update-VersionUI
+        Refresh-UI
+        [System.Windows.Forms.MessageBox]::Show("无法启动后台更新任务：`n$($_.Exception.Message)", '更新失败', 'OK', 'Error') | Out-Null
+    }
+}
+
+# 主定时器调用：后台内置更新完成后回到 UI 线程处理结果
+function Complete-BuiltinUpdateIfDone {
+    if ($null -eq $script:updRun) { return }
+    $run = $script:updRun
+    $done = $false
+    try { $done = $run.Handle.IsCompleted } catch { $done = $true }
+    if (-not $done) { return }
+
+    $script:updRun = $null
+    $result = $null
+    try {
+        $out = $run.PS.EndInvoke($run.Handle)
+        if ($out -and $out.Count -gt 0) { $result = $out[$out.Count - 1] }
+        if ($null -eq $result) {
+            $errs = $run.PS.Streams.Error
+            $msg = '后台任务没有返回结果'
+            if ($errs -and $errs.Count -gt 0) { $msg = '后台任务出错：' + [string]$errs[0] }
+            $result = [pscustomobject]@{ Ok = $false; Message = $msg; ReleaseUrl = 'https://github.com/AdguardTeam/AdGuardHome/releases/latest'; NewVersion = ''; AuthFailed = $false; AuthOk = $false }
+        }
+    } catch {
+        $result = [pscustomobject]@{ Ok = $false; Message = ('后台任务异常：' + $_.Exception.Message); ReleaseUrl = 'https://github.com/AdguardTeam/AdGuardHome/releases/latest'; NewVersion = ''; AuthFailed = $false; AuthOk = $false }
+    } finally {
+        try { $run.PS.Dispose() } catch { }
+        try { $run.Runspace.Close(); $run.Runspace.Dispose() } catch { }
+    }
+    Apply-BuiltinUpdateResult $result $run.Cred
+}
+
+function Apply-BuiltinUpdateResult($result, $cred) {
+    $script:uiModal = $true
+    try {
+        if ($result -and $result.AuthOk) { Set-SavedCred $cred }
+        if ($result -and $result.AuthFailed) { Clear-SavedCred }
+
+        if ($result -and $result.Ok) {
+            $script:verBusy = $false
+            $script:verBusyText = '更新中…'
+            if ($result.NewVersion) {
+                $script:Version = [string]$result.NewVersion
+                if ($null -ne $script:lblCurVer) { $script:lblCurVer.Text = $script:Version }
+            }
+            Reset-ProtectionProbe
+            Refresh-UI
+            Start-VersionCheck
+            [System.Windows.Forms.MessageBox]::Show(
+                "AdGuard Home 内置更新成功，当前版本：$($script:Version)。",
+                '更新完成', 'OK', 'Information') | Out-Null
+            return
+        }
+
+        $script:verBusy = $false
+        $script:verBusyText = '更新中…'
+        $null = Update-VersionUI
+        Refresh-UI
+
+        if ($result -and $result.AuthFailed) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "面板密码验证失败，已清除本机保存的旧密码。`n`n请重新点击「更新版本」（或「切换保护」）再输入一次。",
+                '验证失败', 'OK', 'Warning') | Out-Null
+            return
+        }
+
+        $why = '未知原因'
+        $relUrl = 'https://github.com/AdguardTeam/AdGuardHome/releases/latest'
+        if ($result) {
+            if ($result.Message) { $why = [string]$result.Message }
+            if ($result.ReleaseUrl) { $relUrl = [string]$result.ReleaseUrl }
+        }
+        $r = [System.Windows.Forms.MessageBox]::Show(
+            "AdGuard Home 内置更新没有成功：`n$why`n`n是否打开 GitHub 发布页，自己下载最新安装包？`n下载完成后，再回到这里选择 zip 文件进行离线更新。",
+            '内置更新不可用', 'YesNo', 'Warning', 'Button1')
+        if ($r -eq [System.Windows.Forms.DialogResult]::Yes) { Invoke-ManualUpdateFlow $relUrl }
+    } finally {
+        $script:uiModal = $false
+        Refresh-UI
+    }
 }
 
 # 手动路径：打开 GitHub 发布页 → 用户自己下载 zip → 回来选 zip → 离线更新
@@ -1583,10 +2453,13 @@ function Invoke-ManualUpdateFlow([string]$ReleaseUrl = '') {
     $script:verBusy = $true
     $script:verBusyText = '更新中…'
     $null = Update-VersionUI
+    Refresh-UI
     $script:timer.Start()
 }
 
 function Invoke-UpdateAttempt {
+    if (Test-Updating) { return }
+
     # 已经确认是最新版就别折腾了
     if ($script:verState -eq 'done' -and $script:verLatest) {
         if ((Compare-Version $script:verLatest $script:Version) -le 0) {
@@ -1597,46 +2470,17 @@ function Invoke-UpdateAttempt {
         }
     }
 
-    # 第一优先级：AdGuard Home 自己的在线更新
-    $script:verBusy = $true
-    $script:verBusyText = '内置更新中…'
-    $null = Update-VersionUI
-    [System.Windows.Forms.Application]::DoEvents()
-    $builtin = $null
-    try {
-        $builtin = Invoke-AdgBuiltinUpdate
-    } finally {
-        $script:verBusy = $false
-        $script:verBusyText = '更新中…'
-        $null = Update-VersionUI
-    }
-    if ($builtin -and $builtin.Ok) {
-        if ($builtin.NewVersion) {
-            $script:Version = $builtin.NewVersion
-            if ($null -ne $script:lblCurVer) { $script:lblCurVer.Text = $script:Version }
-        }
-        $null = Update-VersionUI
-        Start-VersionCheck
-        Refresh-UI
-        [System.Windows.Forms.MessageBox]::Show(
-            "AdGuard Home 内置更新成功，当前版本：$($script:Version)。",
-            '更新完成', 'OK', 'Information') | Out-Null
-        return
+    # 内置更新需要面板密码：已保存过就直接用，否则问一次
+    $cred = Get-SavedCred
+    if ($null -eq $cred) {
+        $pwd = Show-PasswordDialog '「内置更新」'
+        if (-not $pwd) { return }
+        $secure = ConvertTo-SecureString $pwd -AsPlainText -Force
+        $cred = New-Object System.Management.Automation.PSCredential('admin', $secure)
     }
 
-    # 内置更新不可用 / 失败：提示并打开 GitHub 发布页，让用户自己下载 zip
-    $why = '未知原因'
-    $relUrl = 'https://github.com/AdguardTeam/AdGuardHome/releases/latest'
-    if ($builtin) {
-        if ($builtin.Message) { $why = $builtin.Message }
-        if ($builtin.ReleaseUrl) { $relUrl = $builtin.ReleaseUrl }
-    }
-    $r = [System.Windows.Forms.MessageBox]::Show(
-        "AdGuard Home 内置更新没有成功：`n$why`n`n是否打开 GitHub 发布页，自己下载最新安装包？`n下载完成后，再回到这里选择 zip 文件进行离线更新。",
-        '内置更新不可用', 'YesNo', 'Warning', 'Button1')
-    if ($r -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-
-    Invoke-ManualUpdateFlow $relUrl
+    # 在后台 runspace 里执行内置更新：窗口保持可响应，结果由主定时器取回
+    Start-BuiltinUpdateAsync $cred
 }
 
 # 命令行：无界面试一次内置更新并打印结果（排障 / 脚本调用用；有新版本时会真的执行内置更新）
@@ -1659,16 +2503,23 @@ function Change-InstallDir {
     $script:InstallDir = $picked
     $script:LogFile    = Join-Path $picked 'AdGuardHome.log'
     $script:ExePath    = Join-Path $picked 'AdGuardHome.exe'
+    $script:verLogPath = ''
+    $script:verLogKey  = ''
+    $script:verLogVal  = ''
+    $script:procStartPid  = 0
+    $script:procStartTime = $null
     if ($null -ne $script:lblInstallDir) {
         $script:lblInstallDir.Text = $picked
         if ($null -ne $script:tip) { $script:tip.SetToolTip($script:lblInstallDir, $picked) }
     }
-    $script:apiFail = $false
+    Update-AdgConfigInfo $picked
+    Reset-ProtectionProbe
     $script:Version = Get-AgVersion
     if ($null -ne $script:lblCurVer) { $script:lblCurVer.Text = $script:Version }
     $null = Update-VersionUI
     Start-VersionCheck
     Refresh-UI
+    if ((Get-SvcState) -eq 'Running') { Start-ProtectionProbe }
 }
 
 # ---- 事件 ----
@@ -1723,6 +2574,69 @@ $script:lblChangeDir.Add_Click({
 
 $script:btnProtect.Add_Click({ Toggle-Protection })
 
+# 主定时器每 4 秒执行一次：全部是轻量本机操作 + 轮询异步任务结果，不做同步网络请求
+function Invoke-UiTick {
+    if ($script:uiModal) { return }
+    Trace-Line ('tick, verState=' + $script:verState)
+    Complete-VersionCheck
+    Complete-BuiltinUpdateIfDone
+
+    # 离线更新子进程结束（用户关掉那个窗口）后，刷新版本并重新检测
+    if ($null -ne $script:updProc) {
+        $exited = $false
+        try { $exited = $script:updProc.HasExited } catch { $exited = $true }
+        if ($exited) {
+            $script:updProc = $null
+            $script:verBusy = $false
+            $script:verBusyText = '更新中…'
+            $script:verLogPath = ''
+            $script:Version = Get-AgVersion
+            if ($null -ne $script:lblCurVer) { $script:lblCurVer.Text = $script:Version }
+            Reset-ProtectionProbe
+            Start-VersionCheck
+        }
+    }
+
+    # 每 20 秒对一次日志里的版本号与服务启动类型（日志未变化时命中缓存，不重复扫描）
+    $script:tickCount++
+    if (($script:tickCount % 5) -eq 0) {
+        $v = Get-AgVersion
+        if ($v -ne '—' -and $v -ne $script:Version) {
+            $script:Version = $v
+            if ($null -ne $script:lblCurVer) { $script:lblCurVer.Text = $v }
+            $null = Update-VersionUI
+        }
+        $sm = Get-ServiceStartModeText
+        if ($sm -and $sm -ne $script:StartModeText) {
+            $script:StartModeText = $sm
+            if ($null -ne $script:lblStartMode) { $script:lblStartMode.Text = $sm }
+        }
+    }
+
+    Refresh-UI
+
+    # 保护状态：异步探测约每 8 秒一次（不阻塞界面）
+    if ($script:lastSvcState -eq 'Running') {
+        if (-not $script:protChecking) {
+            if ($null -ne (Get-SavedCred)) {
+                if (((Get-Date) - $script:protLastStart).TotalSeconds -ge 8) { Start-ProtectionProbe }
+            } else {
+                if ($null -ne $script:protKnown -or $script:protNeedAuth -or $script:protErr) {
+                    $script:protKnown = $null
+                    $script:protNeedAuth = $false
+                    $script:protErr = ''
+                    Update-ProtectionUI
+                }
+            }
+        }
+    } else {
+        if ($null -ne $script:protKnown -or $script:protChecking -or $script:protErr) {
+            Reset-ProtectionProbe
+            Update-ProtectionUI
+        }
+    }
+}
+
 $script:timer = New-Object System.Windows.Forms.Timer
 $script:timer.Interval = 4000
 
@@ -1734,49 +2648,43 @@ $script:verTimer.Add_Tick({
     if ($script:verState -ne 'checking') { $script:verTimer.Stop() }
 })
 
-$script:timer.Add_Tick({
-    Trace-Line ('tick, verState=' + $script:verState)
-    Complete-VersionCheck
+# 保护状态探测专用快轮询：拿到结果就自停
+$script:protTimer = New-Object System.Windows.Forms.Timer
+$script:protTimer.Interval = 200
+$script:protTimer.Add_Tick({
+    Complete-ProtectionProbe
+    if (-not $script:protChecking) { $script:protTimer.Stop() }
+})
 
-    # 离线更新子进程结束（用户关掉那个窗口）后，刷新版本并重新检测
-    if ($null -ne $script:updProc) {
-        $exited = $false
-        try { $exited = $script:updProc.HasExited } catch { $exited = $true }
-        if ($exited) {
-            $script:updProc = $null
-            $script:verBusy = $false
-            $script:Version = Get-AgVersion
-            if ($null -ne $script:lblCurVer) { $script:lblCurVer.Text = $script:Version }
-            Start-VersionCheck
-        }
-    }
+$script:timer.Add_Tick({ Invoke-UiTick })
 
-    # 每 20 秒对一次日志里的版本号，防止更新后短时间内读到旧值
-    $script:tickCount++
-    if (($script:tickCount % 5) -eq 0) {
-        $v = Get-AgVersion
-        if ($v -ne '—' -and $v -ne $script:Version) {
-            $script:Version = $v
-            if ($null -ne $script:lblCurVer) { $script:lblCurVer.Text = $v }
-            $null = Update-VersionUI
-        }
-    }
-
+# 启动预热：进程信息后台采样完成后立即刷新到界面（不用等主定时器 4 秒那一拍），随后自停
+$script:bootTicks = 0
+$script:bootTimer = New-Object System.Windows.Forms.Timer
+$script:bootTimer.Interval = 200
+$script:bootTimer.Add_Tick({
+    $script:bootTicks++
     Refresh-UI
-
-    # 更新进行中，锁住服务按钮，避免和更新脚本抢服务
-    if ($null -ne $script:updProc) {
-        $script:btnStart.Enabled   = $false
-        $script:btnStop.Enabled    = $false
-        $script:btnRestart.Enabled = $false
+    $ready = $false
+    try {
+        $s = [AdgNative]::GetProcSnapshot()
+        if ($s -and $s.Length -ge 4 -and $s[0] -gt 0 -and $s[1] -gt 0) { $ready = $true }
+    } catch { $ready = $true }
+    if ($ready -or $script:bootTicks -ge 25) {
+        $script:bootTimer.Stop()
+        Refresh-UI
     }
 })
+
+# 在窗口显示前就发起版本检测（异步 HTTPS），窗口出来时结果通常已就绪
+if (-not $SelfTest) { Start-VersionCheck }
 
 $script:form.Add_Shown({
     Refresh-UI
     $null = Update-VersionUI
-    if (-not $SelfTest) { Start-VersionCheck }   # 每次打开面板自动检测一次
+    if ((Get-SvcState) -eq 'Running') { Start-ProtectionProbe }
     $script:timer.Start()
+    $script:bootTimer.Start()
 })
 
 # ---- 自检：渲染后截图退出 ----
@@ -1784,11 +2692,33 @@ if ($SelfTest) {
     $script:form.Show()
     [System.Windows.Forms.Application]::DoEvents()
     Refresh-UI
+    # 等保护状态异步探测与后台进程采样完成（最多 2.5 秒），保证截图与输出反映真实状态
+    $deadline = (Get-Date).AddMilliseconds(2500)
+    while ((Get-Date) -lt $deadline) {
+        [System.Windows.Forms.Application]::DoEvents()
+        Complete-ProtectionProbe
+        $ready = $false
+        try {
+            $snap = [AdgNative]::GetProcSnapshot()
+            if ($snap -and $snap.Length -ge 4 -and $snap[0] -gt 0 -and $snap[1] -gt 0) { $ready = $true }
+        } catch { $ready = $true }
+        if ((-not $script:protChecking) -and $ready) { break }
+        Start-Sleep -Milliseconds 50
+    }
+    Refresh-UI
     Start-Sleep -Milliseconds 600
     [System.Windows.Forms.Application]::DoEvents()
+    $null = Update-VersionUI
     # 把版本行右侧控件的真实状态打印出来，便于验证「可点/不可点」的判定
     Write-Output ('InstallDir            : ' + $InstallDir)
     Write-Output ('lblInstallDir.Text    : ' + $script:lblInstallDir.Text)
+    Write-Output ('lblDetail.Text        : ' + $script:lblDetail.Text)
+    Write-Output ('lblWeb.Text           : ' + $script:lblWeb.Text)
+    Write-Output ('lblDns.Text           : ' + $script:lblDns.Text)
+    Write-Output ('lblStartMode.Text     : ' + $script:lblStartMode.Text)
+    Write-Output ('lblProt.Text          : ' + $script:lblProt.Text)
+    Write-Output ('btnProtect.Text       : ' + $script:btnProtect.Text)
+    Write-Output ('WebUrl                : ' + $script:WebUrl)
     Write-Output ('lblChangeDir.Text     : ' + $script:lblChangeDir.Text)
     Write-Output ('verCanUpdate          : ' + $script:verCanUpdate)
     Write-Output ('lblLatest.Text        : ' + $script:lblLatest.Text)

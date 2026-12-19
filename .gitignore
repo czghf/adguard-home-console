@@ -1,5 +1,7 @@
 # 运行时凭据与状态（绝不提交）
 cred.dat
+cred.bin
+latest.txt
 lastzip.txt
 *.trace.log
 

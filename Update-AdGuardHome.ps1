@@ -106,6 +106,51 @@ function Get-AdgVersion {
     return $last.Groups[2].Value
 }
 
+# 从 AdGuardHome.yaml 读取真实的 Web 面板地址与端口（默认 3000），用于更新后的验收
+function Get-PanelBaseUrl {
+    $url = 'http://127.0.0.1:3000'
+    try {
+        $cfg = Join-Path $InstallDir $YamlName
+        if (-not (Test-Path -LiteralPath $cfg)) { return $url }
+        $h = '127.0.0.1'; $p = 3000; $tls = $false
+        $section = ''; $sub = ''
+        foreach ($raw in [IO.File]::ReadAllLines($cfg)) {
+            if ($null -eq $raw) { continue }
+            $line = $raw.TrimEnd()
+            $t = $line.Trim()
+            if ($t -eq '' -or $t.StartsWith('#')) { continue }
+            $indent = $line.Length - $line.TrimStart().Length
+            if ($indent -eq 0) {
+                if ($t -match '^([A-Za-z0-9_]+):') { $section = $Matches[1] } else { $section = '' }
+                $sub = ''
+                continue
+            }
+            if ($section -eq 'http') {
+                if ($indent -eq 2) {
+                    if ($t -match '^([A-Za-z0-9_]+):\s*(.*)$') {
+                        $k = $Matches[1]; $v = $Matches[2].Trim(); $sub = $k
+                        if ($k -eq 'address' -and $v) {
+                            $v = $v.Trim('"').Trim("'")
+                            $hostPart = ''; $port = 0
+                            if ($v -match '^\[([^\]]+)\]:(\d+)$') { $hostPart = $Matches[1]; $port = [int]$Matches[2] }
+                            elseif ($v -match '^([^:]*):(\d+)$') { $hostPart = $Matches[1]; $port = [int]$Matches[2] }
+                            elseif ($v -match '^\d+$') { $port = [int]$v }
+                            if ($port -gt 0) { $p = $port; if ($hostPart) { $h = $hostPart } }
+                        }
+                    }
+                } elseif ($indent -ge 4) {
+                    if ($sub -eq 'tls' -and $t -match '^enabled:\s*(true|false)' -and $Matches[1] -eq 'true') { $tls = $true }
+                }
+            }
+        }
+        if (-not $h -or $h -eq '0.0.0.0' -or $h -eq '::' -or $h -eq '*') { $h = '127.0.0.1' }
+        if ($h -eq 'localhost') { $h = '127.0.0.1' }
+        if ($h.Contains(':')) { $h = '[' + $h + ']' }
+        $scheme = if ($tls) { 'https' } else { 'http' }
+        return ('{0}://{1}:{2}' -f $scheme, $h, $p)
+    } catch { return $url }
+}
+
 # 没给 -Zip 或给的路径不存在时，让用户自己挑（控制台的 Read-Host 只作兜底）
 function Select-ZipInteractive {
     param([string]$StartDir)
@@ -368,8 +413,10 @@ if ($runningVersion -eq $newVersion -or $runningVersion -ne $oldVersion) {
     Write-Warn2 ('日志里读到的版本仍是 ' + $runningVersion + '，请到面板确认')
 }
 try {
-    $r = Invoke-WebRequest -Uri 'http://127.0.0.1:3000/' -TimeoutSec 8 -UseBasicParsing -ErrorAction Stop
-    Write-Ok ('Web 面板响应: HTTP ' + [int]$r.StatusCode)
+    $panelUrl = Get-PanelBaseUrl
+    if ($panelUrl -like 'https://*') { [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true } }
+    $r = Invoke-WebRequest -Uri ($panelUrl + '/') -TimeoutSec 8 -UseBasicParsing -ErrorAction Stop
+    Write-Ok ('Web 面板响应: HTTP ' + [int]$r.StatusCode + '  (' + $panelUrl + ')')
 } catch {
     Write-Warn2 ('Web 面板暂未响应: ' + $_.Exception.Message)
 }
